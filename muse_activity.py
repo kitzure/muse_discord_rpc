@@ -383,13 +383,16 @@ def main():
             # Muse's own transcript cache says whether it is answering, so no
             # process sampling is needed (and nothing on the machine gets hot).
             streaming, pending = chat_busy(now)
+            chat_title = "Main chat" if streaming else ""
             if muse_frontmost():
                 main._muse_front_at = now
             # A side chat writes no transcript, so typing in Muse itself counts.
+            # Muse hides side-chat titles from the filesystem and from the
+            # accessibility tree, so the title can only be named by assertion.
             if not streaming and idle < 90 and now - getattr(main, "_muse_front_at", 0) <= FRONTMOST_TTL:
-                streaming, pending = True, False
+                streaming, pending, chat_title = True, False, "Side chat"
             if streaming and state["mode"] in ("idle", "done"):
-                state = {"mode": "chatting", "task": ""}
+                state = {"mode": "chatting", "task": chat_title}
                 if pending:
                     state["state"] = "Thinking..."
             remote = remote_activity()

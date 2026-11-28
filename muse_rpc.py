@@ -66,33 +66,34 @@ SLEEP_AFTER_SECONDS = 600  # 10 min with no keyboard/mouse -> show Sleeping
 ASSET_BASE = ("https://raw.githubusercontent.com/kitzure/muse_discord_rpc"
               "/main/assets/avatar/activities")
 SMALL_IMAGE = "muse"
+AHUO_BASE = "https://raw.githubusercontent.com/kitzure/ahuo-discord-assets/main"
 MODES = {
     "idle": {
-        "image": f"{ASSET_BASE}/muse-avatar-idle.gif",
+        "image": f"{AHUO_BASE}/ahuo_idle-160.gif",
         "details": "Chatting with Muse AI",
         "state": "Idle",
         "large_text": "Muse - Idle",
     },
     "working": {
-        "image": f"{ASSET_BASE}/muse-avatar-working.gif",
+        "image": f"{AHUO_BASE}/ahuo_working-160.gif",
         "details": "Working with Muse",
         "state": "Working",
         "large_text": "Muse - Working",
     },
     "learning": {
-        "image": f"{ASSET_BASE}/muse-avatar-making-something.gif",
+        "image": f"{AHUO_BASE}/ahuo_learning-160.gif",
         "details": "Learning new skills",
         "state": "Getting new skills",
         "large_text": "Muse - Learning",
     },
     "chatting": {
-        "image": f"{ASSET_BASE}/muse-avatar-working.gif",
+        "image": f"{AHUO_BASE}/ahuo_working-160.gif",
         "details": "Chatting with Muse AI",
         "state": "Responding...",
         "large_text": "Muse - Chatting",
     },
     "done": {
-        "image": f"{ASSET_BASE}/muse-avatar-milestone-level-up.gif",
+        "image": f"{AHUO_BASE}/ahuo_done-160.gif",
         "details": "Finished!",
         "state": "Done",
         "large_text": "Muse - Done!",
@@ -267,6 +268,8 @@ def build_presence(mode, task, details_override, state_override, auto_idle=None)
     else:
         details = cfg["details"].replace("Muse AI", BOT_NAME)
     state = state_override or cfg["state"]
+    if mode == "chatting" and task and not state_override:
+        state = f"In {task}"
     if task and mode == "working" and not state_override:
         state = "Working"
     large_text = (cfg.get("large_text") or "").replace("\u963f\u6d3b", BOT_NAME)\
