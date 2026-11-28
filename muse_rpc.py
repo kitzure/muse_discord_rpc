@@ -394,15 +394,23 @@ def main():
                 except Exception:
                     pass
 
-        if not running and connected:
+        if not running and (connected or not getattr(main, "_cleared", False)):
+            # A dropped pipe leaves Discord showing the last card, so reconnect
+            # and clear instead of trusting the stale connection flag.
             try:
+                if not connected:
+                    rpc = connect_rpc(Presence)
                 rpc.clear()
                 rpc.close()
                 print("Muse closed - presence cleared.", flush=True)
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"Clear failed: {e}", flush=True)
             connected = False
             start_time = None
+            last_key = None
+            main._cleared = True
+        elif running:
+            main._cleared = False
             last_key = None
             rpc = None
 
