@@ -148,10 +148,9 @@ def read_status():
         mode = str(data.get("mode", "idle")).lower()
         if mode not in MODES:
             mode = "idle"
-        return (mode,
-                str(data.get("task", "") or ""),
-                str(data.get("details", "") or ""),
-                str(data.get("state", "") or ""))
+        # Text in status.json is not trusted: a mirrored state let another
+        # program's tool label ("Inspecting processes") reach the public card.
+        return (mode, str(data.get("task", "") or ""), "", "")
     except Exception:
         return ("idle", "", "", "")
 
