@@ -3,18 +3,18 @@
 Muse AI - Discord Rich Presence v3 for macOS
 Shows what Muse is doing on Discord when Muse.app is open.
 
-Modes, with a different animated icon for each:
-  idle     - ahuo_idle.webp     - standing, waiting
-  working  - ahuo_working.webp  - headphones + orange laptop
-  learning - ahuo_learning.webp - holding a glowing orb, getting new skills
-  done     - ahuo_done.webp     - cape + star, finished!
+Modes, with a different animated Muse icon for each:
+  idle     - muse-avatar-idle.gif               - standing, waiting
+  working  - muse-avatar-working.gif            - working
+  learning - muse-avatar-making-something.gif   - learning new skills
+  chatting - muse-avatar-working.gif            - chatting
+  done     - muse-avatar-milestone-level-up.gif - finished!
 
-Personal version: the large image is an Ahuo Art Asset uploaded to
-the "Muse AI" Discord app (static - Art Assets are always stills).
-The small corner image, shown in every mode, is the original fluffy
-Muse avatar, also uploaded as an Art Asset (muse_original).
-The public repo https://github.com/kitzure/muse_discord_rpc has only
-the official Muse avatar and the public code - no Ahuo files in it.
+The large image in each mode is an animated Muse avatar GIF from this
+repo's assets/avatar/activities folder, served as a public https:// URL
+(Discord only animates images given as a public URL, never uploaded Art
+Assets, which are stills). The small corner image, shown in every mode,
+is the blue Muse "M" logo asset ("muse").
 
 How tracking works (honest version):
   The Muse app itself does not tell this helper what the assistant
@@ -48,52 +48,49 @@ import time
 import subprocess
 import sys
 
-CLIENT_ID = os.environ.get("DISCORD_MUSE_CLIENT_ID", "1575569727256793160")
+CLIENT_ID = os.environ.get("DISCORD_MUSE_CLIENT_ID", "YOUR_APPLICATION_ID_HERE")
 
 STATUS_FILE = os.path.expanduser("~/muse-discord-rpc/status.json")
 CHECK_INTERVAL = 15  # seconds between checks
 IDLE_AFTER_SECONDS = 300  # 5 min with no keyboard/mouse -> show Idle
 SLEEP_AFTER_SECONDS = 600  # 10 min with no keyboard/mouse -> show Sleeping
 
-# Personal version: animated Ahuo icons are hosted in a SEPARATE repo
-# just for them (https://github.com/kitzure/ahuo-discord-assets),
-# NOT in the public install repo. Discord only animates images given
-# as a public https:// URL, never uploaded Art Assets (those are stills).
+# Animated Muse icons live in this repo under assets/avatar/activities
+# and are served as public https:// URLs: Discord only animates images
+# given as a public URL, never uploaded Art Assets (those are stills).
 # Use GIF, not WebP: Discord often shows WebP as a still first frame,
 # while GIF is the format it actually animates in Rich Presence.
-# Small corner image in every mode: the blue Muse "M" logo asset ("muse"),
-# NOT the fluffy avatar - the user does not want the fluffy avatar as the small circle.
+# Small corner image in every mode: the blue Muse "M" logo asset ("muse").
 ASSET_BASE = ("https://raw.githubusercontent.com/kitzure/muse_discord_rpc"
               "/main/assets/avatar/activities")
 SMALL_IMAGE = "muse"
-AHUO_BASE = "https://raw.githubusercontent.com/kitzure/ahuo-discord-assets/main"
 MODES = {
     "idle": {
-        "image": f"{AHUO_BASE}/ahuo_idle-160.gif",
+        "image": f"{ASSET_BASE}/muse-avatar-idle.gif",
         "details": "Chatting with Muse AI",
         "state": "Idle",
         "large_text": "Muse - Idle",
     },
     "working": {
-        "image": f"{AHUO_BASE}/ahuo_working-160.gif",
+        "image": f"{ASSET_BASE}/muse-avatar-working.gif",
         "details": "Working with Muse",
         "state": "Working",
         "large_text": "Muse - Working",
     },
     "learning": {
-        "image": f"{AHUO_BASE}/ahuo_learning-160.gif",
+        "image": f"{ASSET_BASE}/muse-avatar-making-something.gif",
         "details": "Learning new skills",
         "state": "Getting new skills",
         "large_text": "Muse - Learning",
     },
     "chatting": {
-        "image": f"{AHUO_BASE}/ahuo_working-160.gif",
+        "image": f"{ASSET_BASE}/muse-avatar-working.gif",
         "details": "Chatting with Muse AI",
         "state": "Responding...",
         "large_text": "Muse - Chatting",
     },
     "done": {
-        "image": f"{AHUO_BASE}/ahuo_done-160.gif",
+        "image": f"{ASSET_BASE}/muse-avatar-milestone-level-up.gif",
         "details": "Finished!",
         "state": "Done",
         "large_text": "Muse - Done!",
@@ -271,8 +268,7 @@ def build_presence(mode, task, details_override, state_override, auto_idle=None)
         state = f"In {task}"
     if task and mode == "working" and not state_override:
         state = "Working"
-    large_text = (cfg.get("large_text") or "").replace("\u963f\u6d3b", BOT_NAME)\
-        .replace("Muse", BOT_NAME)
+    large_text = (cfg.get("large_text") or "").replace("Muse", BOT_NAME)
     return (details[:128], state[:128], cfg["image"], large_text,
             SMALL_IMAGE)
 
@@ -318,7 +314,7 @@ def main():
     start_time = None
     last_key = None
 
-    print(f"Muse Discord RPC v4 watching... (personal, Ahuo via Discord assets) (checks every {CHECK_INTERVAL}s)", flush=True)
+    print(f"Muse Discord RPC v4 watching... (checks every {CHECK_INTERVAL}s)", flush=True)
     print("Modes: idle / working / learning / done - set with set_status.py", flush=True)
 
     while True:
@@ -410,9 +406,11 @@ def main():
             last_key = None
             main._cleared = True
         elif running:
+            # While running, keep the live connection and the last key:
+            # nulling rpc here broke every other update ('NoneType' has no
+            # attribute 'update') and resetting last_key restarted the
+            # elapsed timer every 15 s. Only reset the cleared flag.
             main._cleared = False
-            last_key = None
-            rpc = None
 
         time.sleep(CHECK_INTERVAL)
 

@@ -355,33 +355,6 @@ def muse_frontmost():
     return out == "Muse"
 
 
-MAIN_RECENT = 1800  # a main-chat message this fresh means we are in main chat
-
-
-def main_chat_recent(now):
-    """True when the main transcript's last message is fresh.
-
-    The side-chat fallback fires in the gaps between streamed replies, when
-    chat_busy() is False. Without this check it labels every quiet moment
-    "Side chat" even mid-conversation in the main chat, and the label then
-    sticks until the next idle reset.
-    """
-    try:
-        data = json.load(open(TRANSCRIPT))
-        messages, order = data["messagesById"], data["messageIds"]
-    except Exception:
-        return False
-    last = messages.get(order[-1]) if order else None
-    if not last:
-        return False
-    try:
-        age = now - datetime.fromisoformat(
-            last["createdAt"].replace("Z", "+00:00")).timestamp()
-    except Exception:
-        return False
-    return 0 <= age <= MAIN_RECENT
-
-
 def main():
     if not os.path.isdir(os.path.dirname(STATUS_FILE)):
         sys.exit("muse-discord-rpc folder not found")
@@ -411,26 +384,20 @@ def main():
             # Muse's own transcript cache says whether it is answering, so no
             # process sampling is needed (and nothing on the machine gets hot).
             streaming, pending = chat_busy(now)
-            chat_title = "Main chat" if streaming else ""
             if muse_frontmost():
                 main._muse_front_at = now
             # A side chat writes no transcript, so typing in Muse itself counts.
-            # Muse hides side-chat titles from the filesystem and from the
-            # accessibility tree, so the title can only be named by assertion.
+            # The chat is deliberately NOT named: the watcher cannot tell
+            # which chat Yokey is typing in, and guessing "Main chat" from
+            # transcript freshness was wrong whenever he was in a side chat.
+            # With no task, the card just shows "Chatting with Muse" /
+            # "Responding..." (see muse_rpc.py build_presence).
             if not streaming and idle < 90 and now - getattr(main, "_muse_front_at", 0) <= FRONTMOST_TTL:
-                # Quiet gap in the main chat is still the main chat; only
-                # label it Side chat when the main transcript has gone stale.
-                chat_title = "Main chat" if main_chat_recent(now) else "Side chat"
                 streaming, pending = True, False
             if streaming and state["mode"] in ("idle", "done"):
-                state = {"mode": "chatting", "task": chat_title}
+                state = {"mode": "chatting", "task": ""}
                 if pending:
                     state["state"] = "Thinking..."
-            elif streaming and state["mode"] == "chatting" and chat_title:
-                # Keep the label honest while already chatting: a streaming
-                # main transcript means Main chat, even if an earlier quiet
-                # moment labelled it Side chat.
-                state["task"] = chat_title
             remote = remote_activity()
             if remote and remote["mode"] != "idle":
                 state = {"mode": remote["mode"], "task": remote["task"],
