@@ -221,10 +221,14 @@ def remote_activity():
         written = float(data.get("updated", 0))
     except (TypeError, ValueError):
         return {}
+    mode = str(data.get("mode", "working")).lower()
+    if mode == "chatting":
+        # Side chats cannot be seen on disk, so the claim is refreshed while the
+        # conversation continues; without a refresh it must decay quickly.
+        ttl = min(ttl, 300)
     if time.time() - written > ttl:
         return {}
-    mode = str(data.get("mode", "working")).lower()
-    if mode not in ("working", "learning", "done", "idle"):
+    if mode not in ("working", "learning", "done", "idle", "chatting"):
         mode = "working"
     return {"mode": mode, "task": str(data.get("task", "") or ""),
             "state": str(data.get("state", "") or "")}
@@ -273,10 +277,14 @@ def manual_override(data, idle=0, cpu=0.0, remote=None, chat=False):
     # A "working" claim set by hand outlives the work that justified it: drop it
     # once the Mac shows nothing happening (no input, no Muse CPU, no remote work).
     if data.get("mode") in ("working", "learning"):
-        if idle >= 90 and cpu < MUSE_CPU_FLOOR and not (remote and remote.get("mode") not in (None, "idle")):
+        # A claim written seconds ago is fresh input: only stale ones lose to the
+        # idle rule, so an assistant can announce work that touches no files.
+        if age >= 180 and idle >= 90 and cpu < MUSE_CPU_FLOOR \
+                and not (remote and remote.get("mode") not in (None, "idle")):
             return False
-    # A hand-set "chatting" outlives the reply; the transcript is the truth.
-    if data.get("mode") == "chatting" and not chat:
+    # Side chats leave no transcript, so a fresh asserted "chatting" is trusted;
+    # it still expires with the normal 30-minute manual lifetime.
+    if data.get("mode") == "chatting" and not chat and (age >= 300 or idle >= 300):
         return False
     return True
 
@@ -330,6 +338,20 @@ def chat_busy(now):
     return False, False
 
 
+FRONTMOST_TTL = 120  # seconds since Muse was frontmost that still count as chatting
+
+
+def muse_frontmost():
+    """True when Muse is the active app (the only local hint a side chat leaves)."""
+    try:
+        out = run(["osascript", "-e",
+                   'tell application "System Events" to get name of first process whose frontmost is true'],
+                  timeout=5).strip()
+    except Exception:
+        return False
+    return out == "Muse"
+
+
 def main():
     if not os.path.isdir(os.path.dirname(STATUS_FILE)):
         sys.exit("muse-discord-rpc folder not found")
@@ -359,6 +381,11 @@ def main():
             # Muse's own transcript cache says whether it is answering, so no
             # process sampling is needed (and nothing on the machine gets hot).
             streaming, pending = chat_busy(now)
+            if muse_frontmost():
+                main._muse_front_at = now
+            # A side chat writes no transcript, so typing in Muse itself counts.
+            if not streaming and idle < 90 and now - getattr(main, "_muse_front_at", 0) <= FRONTMOST_TTL:
+                streaming, pending = True, False
             if streaming and state["mode"] in ("idle", "done"):
                 state = {"mode": "chatting", "task": ""}
                 if pending:

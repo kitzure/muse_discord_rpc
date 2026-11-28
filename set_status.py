@@ -17,12 +17,12 @@ import sys
 import time
 
 STATUS_FILE = os.path.expanduser("~/muse-discord-rpc/status.json")
-MODES = {"idle", "working", "learning", "done"}
+MODES = {"idle", "working", "learning", "done", "chatting"}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in MODES:
         print(__doc__)
-        print("Modes: idle, working, learning, done")
+        print("Modes: idle, working, learning, done, chatting")
         sys.exit(1)
     mode = sys.argv[1]
     task = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else ""
