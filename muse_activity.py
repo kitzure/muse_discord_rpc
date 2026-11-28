@@ -268,6 +268,8 @@ def manual_override(data, idle=0, cpu=0.0, remote=None, chat=False):
         return False
     if data.get("source") == "auto":
         return False
+    if data.get("mode") == "idle":
+        return False
     try:
         age = time.time() - float(data.get("updated", 0))
     except (TypeError, ValueError):
