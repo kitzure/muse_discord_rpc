@@ -101,6 +101,8 @@ Works out of the box with zero config. Create `~/.muse-rpc.json` (kept outside g
   "client_id": "OPTIONAL_CUSTOM_DISCORD_APP_ID",
   "bot_name": "Muse AI",
   "timezone": "HKT",
+  "chat_label": "title",
+  "private_label": "Side chat",
   "idle_static": true,
   "clear_when_idle": false,
   "small_image": "https://raw.githubusercontent.com/kitzure/muse_discord_rpc/main/muse-logo.png",
@@ -119,6 +121,27 @@ Works out of the box with zero config. Create `~/.muse-rpc.json` (kept outside g
 - Want a custom card title instead of `Muse AI`? Create a free app at [discord.com/developers/applications](https://discord.com/developers/applications) and pass its Application ID to `install_windows.ps1 -ClientId ...`, `./install_macos.sh <ID>`, or `client_id` in `~/.muse-rpc.json`.
 - Set `"clear_when_idle": true` on a secondary machine if you leave Muse open on both Mac and Windows at the same time.
 - Persona name falls back automatically from `bot_name` → `~/.muse-bot-name` → Muse's native identity cache (`com.meta.endo.plist` / `avatar-manifest.json`) → Discord app name.
+
+### Side-Chat Detection & Privacy Modes (`chat_label`)
+
+Muse does not save side-chat transcripts to disk, so `muse_activity.py` optionally reads the active chat's title/composer label from Muse's window accessibility tree (skipping message contents entirely) and remembers it across the turn even if you minimize or close the window mid-task:
+
+| `"chat_label"` in `~/.muse-rpc.json` | Example Side Chat (`Google Vids`) | Main Chat | Notes |
+|---|---|---|---|
+| `"title"` | `Working on Google Vids` / `Finished: Google Vids` | `Working with Muse AI` | Shows exact side-chat title |
+| `"private"` | `Working in Side chat` / `Finished in Side chat` | `Working in Main chat` | Never logs or publishes chat titles (customize text via `"private_label"`) |
+| `"off"` *(default)* | `Working with Muse AI` / `Finished!` | `Working with Muse AI` | Zero UI inspection |
+
+Switch modes live at any time (hot-reloads within 5 seconds, no daemon restart needed):
+
+```bash
+python3 set_status.py label title                   # exact side-chat title ("Working on Google Vids")
+python3 set_status.py label private                 # private generic label ("Working in Side chat")
+python3 set_status.py label private "Private task"  # custom private label ("Working on Private task")
+python3 set_status.py label off                     # disable chat-title labels
+```
+
+> **macOS Accessibility note for background LaunchAgents:** Windows UI Automation requires zero permissions. On macOS, a background LaunchAgent needs **System Settings → Privacy & Security → Accessibility** granted to the real Python binary in your plist (e.g. Homebrew `/opt/homebrew/bin/python3.11`, not Apple's `/usr/bin/python3` shim). Run `python3 muse_activity.py --request-accessibility` once to open the macOS prompt.
 
 ---
 

@@ -16,7 +16,8 @@ Modes (static avatar when idle, animated GIFs when busy):
   done     - muse-avatar-milestone-level-up.gif        - Finished! (35s hold)
 
 Personal customization lives outside git in ~/.muse-rpc.json (client_id,
-bot_name, timezone, idle_static, small_image, images, clear_when_idle).
+bot_name, timezone, chat_label, private_label, idle_static, small_image,
+images, clear_when_idle).
 """
 from __future__ import annotations
 
@@ -74,6 +75,25 @@ IANA_TZ_SHORT = {
     "UTC": "UTC",
 }
 
+WINDOWS_TZ_SHORT = {
+    "China Standard Time": "CST",
+    "Taipei Standard Time": "CST",
+    "Hong Kong Standard Time": "HKT",
+    "Singapore Standard Time": "SGT",
+    "Tokyo Standard Time": "JST",
+    "Korea Standard Time": "KST",
+    "Pacific Standard Time": "PST",
+    "Pacific Daylight Time": "PDT",
+    "Eastern Standard Time": "EST",
+    "Eastern Daylight Time": "EDT",
+    "Central Standard Time": "CST",
+    "Central Daylight Time": "CDT",
+    "Mountain Standard Time": "MST",
+    "Mountain Daylight Time": "MDT",
+    "GMT Standard Time": "GMT",
+    "Greenwich Standard Time": "GMT",
+}
+
 
 def log(msg: str) -> None:
     """pythonw.exe-safe logger: writes to stdout when valid, else to rpc.log."""
@@ -113,6 +133,82 @@ def _cached_text(path: pathlib.Path) -> str:
         return path.read_text(encoding="utf-8-sig").strip()
     except Exception:
         return ""
+
+
+def resolve_chat_label_mode(config: Dict[str, Any]) -> str:
+    """Resolve side-chat display policy: 'title', 'private', or 'off'."""
+    raw: Any = os.environ.get("MUSE_RPC_CHAT_LABEL", "").strip()
+    if not raw:
+        raw = config.get("chat_label", config.get("side_chat_mode", "off"))
+    if raw is True:
+        return "title"
+    if raw is False or raw is None:
+        return "off"
+    val = str(raw).strip().lower()
+    if val in ("title", "exact", "name", "on", "true"):
+        return "title"
+    if val in ("private", "generic", "redacted", "hidden"):
+        return "private"
+    return "off"
+
+
+def apply_chat_label_policy(
+    mode: str,
+    task: str,
+    details_override: str,
+    state_override: str,
+    chat_kind: str,
+    chat_title: str,
+    chat_label_mode: str,
+    config: Dict[str, Any],
+) -> Tuple[str, str, str]:
+    """Derive (task, details_override, state_override) according to chat_label policy.
+
+    Manual tasks and explicit details_override always win untouched.
+    """
+    if task or details_override or mode == "idle" or chat_label_mode == "off" or not chat_kind:
+        return (task, details_override, state_override)
+
+    if chat_label_mode == "title":
+        if chat_kind == "side":
+            if chat_title:
+                return (chat_title, details_override, state_override)
+            return apply_chat_label_policy(
+                mode, task, details_override, state_override, "side", "", "private", config
+            )
+        if chat_kind == "channel":
+            label = chat_title or "Channel"
+            if mode in ("working", "waiting", "approval") or (
+                mode == "learning" and state_override == "Making something"
+            ):
+                return ("", f"Working in {label}", state_override)
+            if mode == "chatting" and not state_override:
+                return ("", details_override, f"In {label}")
+            if mode == "done":
+                return ("", f"Finished in {label}", state_override)
+        return (task, details_override, state_override)
+
+    # chat_label_mode == "private": never expose chat_title
+    custom_side = str(config.get("private_label") or "").strip()
+    private_labels = config.get("private_labels") if isinstance(config.get("private_labels"), dict) else {}
+    default_map = {
+        "side": custom_side or "Side chat",
+        "main": "Main chat",
+        "channel": "Channel",
+    }
+    label = str(private_labels.get(chat_kind) or default_map.get(chat_kind, "Side chat")).strip()
+    prep = "on" if (chat_kind == "side" and custom_side and custom_side.lower() != "side chat") else "in"
+
+    if mode in ("working", "waiting", "approval") or (
+        mode == "learning" and state_override == "Making something"
+    ):
+        return ("", f"Working {prep} {label}", state_override)
+    if mode == "chatting" and not state_override:
+        return ("", details_override, f"In {label}")
+    if mode == "done":
+        done_prefix = "Finished:" if prep == "on" else "Finished in"
+        return ("", f"{done_prefix} {label}", state_override)
+    return (task, details_override, state_override)
 
 
 def build_modes(config: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, str]], str]:
@@ -184,26 +280,6 @@ def resolve_client_id(config: Dict[str, Any]) -> str:
     if cfg_id and cfg_id != "YOUR_APPLICATION_ID_HERE":
         return cfg_id
     return DEFAULT_CLIENT_ID
-
-
-WINDOWS_TZ_SHORT = {
-    "China Standard Time": "CST",
-    "Taipei Standard Time": "CST",
-    "Hong Kong Standard Time": "HKT",
-    "Singapore Standard Time": "SGT",
-    "Tokyo Standard Time": "JST",
-    "Korea Standard Time": "KST",
-    "Pacific Standard Time": "PST",
-    "Pacific Daylight Time": "PDT",
-    "Eastern Standard Time": "EST",
-    "Eastern Daylight Time": "EDT",
-    "Central Standard Time": "CST",
-    "Central Daylight Time": "CDT",
-    "Mountain Standard Time": "MST",
-    "Mountain Daylight Time": "MDT",
-    "GMT Standard Time": "GMT",
-    "Greenwich Standard Time": "GMT",
-}
 
 
 def resolve_timezone(config: Dict[str, Any]) -> str:
@@ -292,7 +368,7 @@ def fetch_persona_name() -> str:
     manifest = paths.get("avatar_manifest")
     if manifest and manifest.is_file():
         try:
-            raw = json.loads(manifest.read_text(encoding="utf-8"))
+            raw = json.loads(manifest.read_text(encoding="utf-8-sig"))
             payload = raw.get("payload") if isinstance(raw, dict) else None
             if isinstance(payload, dict):
                 name = str(payload.get("name") or "").strip()
@@ -337,14 +413,19 @@ def read_status(
     modes: Dict[str, Dict[str, str]],
     tracker: Optional[MuseActivityTracker] = None,
     now: Optional[float] = None,
-) -> Tuple[str, str, str, str]:
-    """Return (mode, task, details_override, state_override).
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str, str, str, Optional[Dict[str, Any]]]:
+    """Return (mode, task, details_override, state_override, tracker_snapshot).
 
     Preserves safe local state from Muse-only detection and set_activity.py
-    (Waiting for subagents, Thinking..., Waiting for approval, Making something)
-    while stripping untrusted free-form text from remote.json.
+    while stripping untrusted free-form text from remote.json, and applies
+    chat_label policy ('title', 'private', 'off') when no manual task is set.
     """
     now_ts = now if now is not None else time.time()
+    cfg = config or {}
+    chat_label_mode = resolve_chat_label_mode(cfg)
+    include_ui = chat_label_mode != "off"
+
     status_data: Optional[Dict[str, Any]] = None
     if STATUS_FILE.is_file():
         try:
@@ -354,7 +435,7 @@ def read_status(
         except Exception:
             status_data = None
 
-    snap = tracker.poll(now_ts) if tracker is not None else None
+    snap = tracker.poll(now_ts, include_chat_ui=include_ui) if tracker is not None else None
 
     if status_data and manual_override(status_data, now=now_ts):
         mode = str(status_data.get("mode", "idle")).lower()
@@ -368,7 +449,7 @@ def read_status(
         if explicit and not is_remote:
             state_o = explicit.get("state", state_o)
             details_o = explicit.get("details", details_o)
-        return (mode, task, details_o, state_o)
+        return (mode, task, details_o, state_o, snap)
 
     if status_data and status_data.get("source") == "auto":
         try:
@@ -385,6 +466,7 @@ def read_status(
                     str(status_data.get("task", "") or ""),
                     "" if is_remote else str(status_data.get("details", "") or ""),
                     "" if is_remote else str(status_data.get("state", "") or ""),
+                    snap,
                 )
 
     if snap is not None:
@@ -392,12 +474,21 @@ def read_status(
         if mode not in modes:
             mode = "idle"
         is_remote = bool(snap.get("remote"))
-        return (
-            mode,
-            str(snap.get("task", "") or ""),
-            "" if is_remote else str(snap.get("details", "") or ""),
-            "" if is_remote else str(snap.get("state", "") or ""),
-        )
+        task = str(snap.get("task", "") or "")
+        details_o = "" if is_remote else str(snap.get("details", "") or "")
+        state_o = "" if is_remote else str(snap.get("state", "") or "")
+        if not is_remote:
+            task, details_o, state_o = apply_chat_label_policy(
+                mode,
+                task,
+                details_o,
+                state_o,
+                str(snap.get("chat_kind") or ""),
+                str(snap.get("chat_title") or ""),
+                chat_label_mode,
+                cfg,
+            )
+        return (mode, task, details_o, state_o, snap)
 
     if status_data:
         mode = str(status_data.get("mode", "idle")).lower()
@@ -409,8 +500,9 @@ def read_status(
             str(status_data.get("task", "") or ""),
             "" if is_remote else str(status_data.get("details", "") or ""),
             "" if is_remote else str(status_data.get("state", "") or ""),
+            snap,
         )
-    return ("idle", "", "", "")
+    return ("idle", "", "", "", snap)
 
 
 def build_presence(
@@ -439,6 +531,8 @@ def build_presence(
     if details_override:
         details = details_override
     elif task and mode in ("working", "waiting", "approval"):
+        details = f"Working on {task}"
+    elif task and mode == "learning" and state_override == "Making something":
         details = f"Working on {task}"
     elif task and mode == "learning":
         details = f"Learning: {task}"
@@ -502,11 +596,16 @@ def run_once_diagnostics() -> int:
     modes, small_image = build_modes(config)
     client_id = resolve_client_id(config)
     tz_label = resolve_timezone(config)
+    chat_label_mode = resolve_chat_label_mode(config)
     bot_name = fetch_bot_name(client_id, config)
     tracker = MuseActivityTracker()
     now = time.time()
-    snap = tracker.poll(now)
-    mode, task, details_o, state_o = read_status(modes, tracker=tracker, now=now)
+    mode, task, details_o, state_o, snap = read_status(
+        modes, tracker=tracker, now=now, config=config
+    )
+    assert snap is not None
+    if chat_label_mode == "private" and snap.get("chat_title"):
+        snap = dict(snap, chat_title="<redacted:private>")
     idle_s = snap.get("idle_seconds")
     auto_idle = None
     if mode == "idle" and idle_s is not None:
@@ -526,6 +625,7 @@ def run_once_diagnostics() -> int:
         "config_file": str(CONFIG_FILE) if CONFIG_FILE.is_file() else None,
         "bot_name": bot_name,
         "timezone": tz_label,
+        "chat_label": chat_label_mode,
         "mode": mode,
         "task": task,
         "auto_idle": auto_idle,
@@ -540,7 +640,7 @@ def run_once_diagnostics() -> int:
     return 0
 
 
-def run_test_mode(test_mode: str, duration_sec: int) -> int:
+def run_test_mode(test_mode: str, duration_sec: int, test_task: str = "") -> int:
     config = load_user_config()
     modes, small_image = build_modes(config)
     if test_mode not in modes:
@@ -560,7 +660,7 @@ def run_test_mode(test_mode: str, duration_sec: int) -> int:
     tz_label = resolve_timezone(config)
     start_ts = int(time.time())
     details, state, image, large_text, small_img = build_presence(
-        test_mode, "", "", "", modes, small_image, bot_name, auto_idle=None
+        test_mode, test_task, "", "", modes, small_image, bot_name, auto_idle=None
     )
     display_state = format_display_state(test_mode, state, "", start_ts, tz_label)
     rpc = connect_rpc(Presence, client_id)
@@ -594,11 +694,12 @@ def main() -> None:
     if "--test-mode" in args:
         idx = args.index("--test-mode")
         if idx + 1 >= len(args):
-            log("Usage: python3 muse_rpc.py --test-mode <mode> [seconds]")
+            log("Usage: python3 muse_rpc.py --test-mode <mode> [seconds] [task]")
             sys.exit(1)
         t_mode = args[idx + 1].strip().lower()
         t_sec = int(args[idx + 2]) if idx + 2 < len(args) else 15
-        sys.exit(run_test_mode(t_mode, t_sec))
+        t_task = " ".join(args[idx + 3:]).strip() if idx + 3 < len(args) else ""
+        sys.exit(run_test_mode(t_mode, t_sec, t_task))
 
     config = load_user_config()
     client_id = resolve_client_id(config)
@@ -616,6 +717,7 @@ def main() -> None:
     rpc: Any = None
     connected = False
     cleared = False
+    warned_ax = False
     start_time: Optional[int] = None
     last_timer_key: Optional[Tuple[str, str, Optional[str]]] = None
     last_payload_key: Optional[Tuple[str, str, Optional[int], str, str, str]] = None
@@ -623,18 +725,28 @@ def main() -> None:
     bot_name_cached = fetch_bot_name(client_id, config)
     bot_name_at = time.time()
 
-    log(f"Muse Discord RPC v5 watching... (Muse-only, checks every {CHECK_INTERVAL}s)")
+    chat_label_init = resolve_chat_label_mode(config)
+    log(
+        f"Muse Discord RPC v5 watching... (Muse-only, chat_label={chat_label_init}, "
+        f"checks every {CHECK_INTERVAL}s)"
+    )
     log("Modes: idle / working / chatting / learning / waiting / approval / done")
 
     while True:
         now = time.time()
-        if now - bot_name_at >= 60:
+        try:
+            cfg_mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.is_file() else 0.0
+        except Exception:
+            cfg_mtime = 0.0
+        if now - bot_name_at >= 60 or cfg_mtime != getattr(main, "_cfg_mtime", -1.0):
+            main._cfg_mtime = cfg_mtime  # type: ignore[attr-defined]
             config = load_user_config()
             bot_name_cached = fetch_bot_name(client_id, config)
             bot_name_at = now
 
         modes, small_image = build_modes(config)
         tz_label = resolve_timezone(config)
+        chat_label_mode = resolve_chat_label_mode(config)
         clear_when_idle = bool(config.get("clear_when_idle", False))
 
         running = is_muse_running()
@@ -655,11 +767,24 @@ def main() -> None:
                 connected = False
 
         if running and connected:
-            mode, task, details_o, state_o = read_status(modes, tracker=tracker, now=now)
-            idle_s = get_idle_seconds()
+            mode, task, details_o, state_o, snap = read_status(
+                modes, tracker=tracker, now=now, config=config
+            )
+            if (
+                sys.platform == "darwin"
+                and chat_label_mode != "off"
+                and snap is not None
+                and not snap.get("accessibility_trusted", True)
+                and not warned_ax
+            ):
+                log(
+                    "Note: Grant Accessibility to Python in System Settings -> Privacy & Security "
+                    "-> Accessibility (or run: python3 muse_activity.py --request-accessibility) "
+                    "so background side-chat detection can read Muse's active chat."
+                )
+                warned_ax = True
 
-            # Tiered auto_idle applies ONLY when Muse itself is already idle,
-            # so AFK never cuts off live Muse work/subagents.
+            idle_s = get_idle_seconds()
             auto_idle: Optional[str] = None
             if mode == "idle" and idle_s is not None:
                 if idle_s >= SLEEP_AFTER_SECONDS:
@@ -679,7 +804,8 @@ def main() -> None:
                     last_timer_key = None
                     start_time = None
             else:
-                timer_key = (mode, task, auto_idle if mode == "idle" else None)
+                timer_label = details_o if (not task and chat_label_mode == "private") else task
+                timer_key = (mode, timer_label, auto_idle if mode == "idle" else None)
                 if timer_key != last_timer_key or start_time is None:
                     start_time = int(now)
                     last_timer_key = timer_key

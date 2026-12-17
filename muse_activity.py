@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Cross-platform Muse-only activity tracker for macOS and Windows.
 
-Drives Discord Rich Presence exclusively from Muse's own native state and logs
-(never from global file scans or unrelated terminal/editor processes, so Claude
-Code, Antigravity, Codex, Xcode, and VS Code never trigger false positives).
+Drives Discord Rich Presence exclusively from Muse's own native state, logs,
+and optional window accessibility metadata (never from global file scans or
+unrelated terminal/editor processes, so Claude Code, Antigravity, Codex, Xcode,
+and VS Code never trigger false positives).
 
 Native signals inspected:
   * Windows: LocalState\\run.json (context.agent_activity, voice_call, node_commands)
              LocalState\\logs\\debug.jsonl ([Chat] task_status & turn-finished events)
+             Optional WebView2 UI Automation for active side-chat title / thread kind
   * macOS:   com.meta.endo NSUserDefaults / ~/Library/Preferences/com.meta.endo.plist
-             (endo_previous_run_context.agent_activity, voice_call, node_commands)
+             (endo_previous_run_context.agent_activity, voice_call, node_commands, windows)
+             Optional WKWebView AXUIElement read for active side-chat title / thread kind
              plus run.json / DebugLogs/*.jsonl when present
   * Both:    HatchEmbedDurableCache/chat-main-transcript.json (isTextStreaming)
              Manual overrides via set_status.py (status.json) & set_activity.py (activity.json)
@@ -45,11 +48,15 @@ REPLY_FRESH = 10
 PENDING_WINDOW_WITH_RUN = 15
 PENDING_WINDOW_FALLBACK = 120
 DEBUG_BUSY_FRESH = 90
+CHAT_UI_CACHE_SECONDS = 4.0
+WIN_CHAT_UI_CACHE_SECONDS = 8.0
 
 VALID_MODES = ("idle", "working", "learning", "chatting", "waiting", "approval", "done")
 BUSY_MODES = ("working", "learning", "chatting", "waiting", "approval")
 IDLE_TOKENS = {"", "idle", "none", "null", "offline", "ready", "online"}
 INACTIVE_TOKENS = {"", "none", "null", "false", "0", "[]", "{}", "idle", "ended", "disconnected"}
+NAV_IGNORE_TITLES = {"side chats", "channels", "new side chat", "search", "side chat options"}
+NON_CHAT_URL_PARTS = ("/feed", "/ideas", "/goals", "/library", "/settings")
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -334,6 +341,301 @@ class _MacCFPrefsReader:
 _MAC_PREFS = _MacCFPrefsReader()
 
 
+def parse_chat_signals(
+    url: Optional[str],
+    aria_current: Optional[str],
+    composer: Optional[str],
+) -> Tuple[str, str]:
+    """Normalize raw UI accessibility signals into (chat_kind, chat_title).
+
+    chat_kind is one of: 'side', 'main', 'channel', or ''.
+    """
+    clean_url = (url or "").strip()
+    clean_aria = (aria_current or "").strip()
+    clean_comp = (composer or "").strip()
+
+    if clean_comp.startswith("Message in "):
+        title = clean_comp[len("Message in "):].strip()
+        if title:
+            if title.lower() == "main chat":
+                return ("main", "Main chat")
+            if "channel conversation" in title.lower():
+                ch = title.split(" Channel conversation")[0].strip() or "Channel"
+                return ("channel", ch)
+            return ("side", title)
+
+    if clean_aria and clean_aria.lower() not in NAV_IGNORE_TITLES:
+        if clean_aria.lower() == "main chat":
+            return ("main", "Main chat")
+        if "channel conversation" in clean_aria.lower():
+            ch = clean_aria.split(" Channel conversation")[0].strip() or "Channel"
+            return ("channel", ch)
+        return ("side", clean_aria)
+
+    low_url = clean_url.lower()
+    if "/thread/" in low_url:
+        return ("side", "")
+    if low_url and any(part in low_url for part in NON_CHAT_URL_PARTS):
+        return ("", "")
+    if clean_comp and ("message" in clean_comp.lower() or "ask" in clean_comp.lower()):
+        return ("main", "Main chat")
+    return ("", "")
+
+
+class _MacAXChatReader:
+    """Fast macOS Accessibility reader for Muse.app's active chat thread/title.
+
+    Skips 'Chat messages' DOM subtrees so message bodies are never read and scans
+    complete in ~15-40 ms. Degrades gracefully when Accessibility isn't granted.
+    """
+
+    K_UTF8 = 0x08000100
+
+    def __init__(self) -> None:
+        self._ax: Any = None
+        self._cf: Any = None
+        self._failed = False
+
+    def _ensure(self) -> bool:
+        if self._ax is not None and self._cf is not None:
+            return True
+        if self._failed or sys.platform != "darwin":
+            return False
+        try:
+            ax_path = ctypes.util.find_library("ApplicationServices")
+            cf_path = ctypes.util.find_library("CoreFoundation")
+            if not ax_path or not cf_path:
+                self._failed = True
+                return False
+            ax = ctypes.cdll.LoadLibrary(ax_path)
+            cf = ctypes.cdll.LoadLibrary(cf_path)
+
+            ax.AXIsProcessTrusted.argtypes = []
+            ax.AXIsProcessTrusted.restype = ctypes.c_bool
+            ax.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+            ax.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
+            ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int32]
+            ax.AXUIElementCreateApplication.restype = ctypes.c_void_p
+            ax.AXUIElementCopyAttributeValue.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+            cf.CFArrayGetCount.restype = ctypes.c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+            cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+            cf.CFGetTypeID.restype = ctypes.c_ulong
+            cf.CFStringGetTypeID.argtypes = []
+            cf.CFStringGetTypeID.restype = ctypes.c_ulong
+            cf.CFURLGetTypeID.argtypes = []
+            cf.CFURLGetTypeID.restype = ctypes.c_ulong
+            cf.CFURLGetString.argtypes = [ctypes.c_void_p]
+            cf.CFURLGetString.restype = ctypes.c_void_p
+            cf.CFDictionaryCreate.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            cf.CFDictionaryCreate.restype = ctypes.c_void_p
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+            self._ax = ax
+            self._cf = cf
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def is_trusted(self, prompt: bool = False) -> bool:
+        if not self._ensure():
+            return False
+        if not prompt:
+            return bool(self._ax.AXIsProcessTrusted())
+        try:
+            cf = self._cf
+            key = cf.CFStringCreateWithCString(None, b"AXTrustedCheckOptionPrompt", self.K_UTF8)
+            k_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue")
+            keys = (ctypes.c_void_p * 1)(key)
+            vals = (ctypes.c_void_p * 1)(k_true)
+            opts = cf.CFDictionaryCreate(None, keys, vals, 1, None, None)
+            trusted = bool(self._ax.AXIsProcessTrustedWithOptions(opts))
+            if opts:
+                cf.CFRelease(opts)
+            if key:
+                cf.CFRelease(key)
+            return trusted
+        except Exception:
+            return bool(self._ax.AXIsProcessTrusted())
+
+    def _copy_attr(self, elem: int, attr: str) -> Optional[int]:
+        cf = self._cf
+        out = ctypes.c_void_p()
+        key = cf.CFStringCreateWithCString(None, attr.encode("utf-8"), self.K_UTF8)
+        if not key:
+            return None
+        try:
+            rc = self._ax.AXUIElementCopyAttributeValue(elem, key, ctypes.byref(out))
+            return out.value if rc == 0 and out.value else None
+        finally:
+            cf.CFRelease(key)
+
+    def _to_str(self, val: Optional[int]) -> Optional[str]:
+        if not val:
+            return None
+        cf = self._cf
+        tid = cf.CFGetTypeID(val)
+        if tid == cf.CFStringGetTypeID():
+            buf = ctypes.create_string_buffer(1024)
+            if cf.CFStringGetCString(val, buf, 1024, self.K_UTF8):
+                return buf.value.decode("utf-8", "ignore")
+            return None
+        if tid == cf.CFURLGetTypeID():
+            s_ref = cf.CFURLGetString(val)
+            if s_ref:
+                buf = ctypes.create_string_buffer(1024)
+                if cf.CFStringGetCString(s_ref, buf, 1024, self.K_UTF8):
+                    return buf.value.decode("utf-8", "ignore")
+        return None
+
+    def _str_attr(self, elem: int, attr: str) -> Optional[str]:
+        raw = self._copy_attr(elem, attr)
+        if not raw:
+            return None
+        try:
+            return self._to_str(raw)
+        finally:
+            self._cf.CFRelease(raw)
+
+    def read_active_chat(self, pid: int) -> Dict[str, Any]:
+        if not self.is_trusted(prompt=False):
+            return {"trusted": False, "chat_kind": "", "chat_title": ""}
+        cf = self._cf
+        app = self._ax.AXUIElementCreateApplication(int(pid))
+        if not app:
+            return {"trusted": True, "chat_kind": "", "chat_title": ""}
+        found: Dict[str, Optional[str]] = {"url": None, "aria_current": None, "composer": None}
+        visited = [0]
+
+        def walk(el: int, in_side_nav: bool, depth: int) -> None:
+            if depth > 15 or visited[0] > 260:
+                return
+            if found["url"] and found["composer"] and found["aria_current"]:
+                return
+            visited[0] += 1
+            role = self._str_attr(el, "AXRole") or ""
+            if role == "AXGroup":
+                label = self._str_attr(el, "AXDescription") or self._str_attr(el, "AXTitle") or ""
+                if label == "Chat messages":
+                    return
+                if label == "Side chats":
+                    in_side_nav = True
+            elif role == "AXWebArea" and not found["url"]:
+                found["url"] = self._str_attr(el, "AXURL")
+            elif role == "AXButton" and in_side_nav and not found["aria_current"]:
+                if self._str_attr(el, "AXARIACurrent") == "page":
+                    found["aria_current"] = self._str_attr(el, "AXTitle")
+            elif role == "AXTextArea" and not found["composer"]:
+                comp = (
+                    self._str_attr(el, "AXTitle")
+                    or self._str_attr(el, "AXPlaceholderValue")
+                    or self._str_attr(el, "AXDescription")
+                )
+                if comp:
+                    found["composer"] = comp
+
+            arr = self._copy_attr(el, "AXChildren")
+            if not arr:
+                return
+            try:
+                count = cf.CFArrayGetCount(arr)
+                for idx in range(min(count, 40)):
+                    child = cf.CFArrayGetValueAtIndex(arr, idx)
+                    if child:
+                        walk(child, in_side_nav, depth + 1)
+            finally:
+                cf.CFRelease(arr)
+
+        wins = self._copy_attr(app, "AXWindows")
+        try:
+            if wins:
+                w_count = cf.CFArrayGetCount(wins)
+                for idx in range(min(w_count, 4)):
+                    win = cf.CFArrayGetValueAtIndex(wins, idx)
+                    if win:
+                        walk(win, False, 0)
+        finally:
+            if wins:
+                cf.CFRelease(wins)
+            cf.CFRelease(app)
+
+        kind, title = parse_chat_signals(found["url"], found["aria_current"], found["composer"])
+        return {
+            "trusted": True,
+            "chat_kind": kind,
+            "chat_title": title,
+        }
+
+
+_MAC_AX = _MacAXChatReader()
+
+
+def _read_windows_active_chat(pids: List[int]) -> Dict[str, Any]:
+    """Query Muse.Root.exe's WebView2 UI Automation tree on Windows (no extra deps)."""
+    if sys.platform != "win32" or not pids:
+        return {"trusted": True, "chat_kind": "", "chat_title": ""}
+    ps_script = (
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
+        f"$pids=@({','.join(str(p) for p in pids)}); "
+        "$root=[System.Windows.Automation.AutomationElement]::RootElement; "
+        "$winCond=New-Object System.Windows.Automation.PropertyCondition("
+        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
+        "[System.Windows.Automation.ControlType]::Window); "
+        "$wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,$winCond); "
+        "$comp=''; $aria=''; "
+        "foreach($w in $wins){ "
+        "  if($pids -notcontains $w.Current.ProcessId -and $w.Current.Name -ne 'Muse'){ continue } "
+        "  $editCond=New-Object System.Windows.Automation.PropertyCondition("
+        "    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
+        "    [System.Windows.Automation.ControlType]::Edit); "
+        "  $edits=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$editCond); "
+        "  foreach($e in $edits){ if($e.Current.Name){ $comp=$e.Current.Name; if($comp -like 'Message in *'){ break } } } "
+        "  if($comp -like 'Message in *'){ break } "
+        "} "
+        "@{composer=$comp;aria_current=$aria} | ConvertTo-Json -Compress"
+    )
+    out = _run_cmd(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+        timeout=2.5,
+    )
+    if not out:
+        return {"trusted": True, "chat_kind": "", "chat_title": ""}
+    try:
+        parsed = json.loads(out)
+        if isinstance(parsed, dict):
+            kind, title = parse_chat_signals(None, parsed.get("aria_current"), parsed.get("composer"))
+            return {"trusted": True, "chat_kind": kind, "chat_title": title}
+    except Exception:
+        pass
+    return {"trusted": True, "chat_kind": "", "chat_title": ""}
+
+
+def is_accessibility_trusted(prompt: bool = False) -> bool:
+    if sys.platform == "darwin":
+        return _MAC_AX.is_trusted(prompt=prompt)
+    return True
+
+
 def _read_run_json(path: Optional[pathlib.Path]) -> Optional[Dict[str, Any]]:
     if not path or not path.is_file():
         return None
@@ -354,6 +656,7 @@ def _read_run_json(path: Optional[pathlib.Path]) -> Optional[Dict[str, Any]]:
             "agent_activity": str(ctx.get("agent_activity") or raw.get("agent_activity") or "").strip().lower(),
             "voice_call": ctx.get("voice_call"),
             "node_commands": ctx.get("node_commands"),
+            "windows": str(ctx.get("windows") or ""),
         }
     except Exception:
         return None
@@ -368,6 +671,7 @@ def _read_macos_run_prefs(prefs_path: Optional[pathlib.Path]) -> Optional[Dict[s
     phase = _MAC_PREFS.get_str("endo_previous_run_phase")
     voice_call = _MAC_PREFS.get_str("endo_previous_run_context.voice_call")
     node_cmds = _MAC_PREFS.get_str("endo_previous_run_context.node_commands")
+    windows = _MAC_PREFS.get_str("endo_previous_run_context.windows")
     alive_ts = 0.0
 
     if prefs_path and prefs_path.is_file():
@@ -384,6 +688,8 @@ def _read_macos_run_prefs(prefs_path: Optional[pathlib.Path]) -> Optional[Dict[s
                 voice_call = str(plist_data.get("endo_previous_run_context.voice_call") or "")
             if node_cmds is None and "endo_previous_run_context.node_commands" in plist_data:
                 node_cmds = str(plist_data.get("endo_previous_run_context.node_commands") or "")
+            if windows is None and "endo_previous_run_context.windows" in plist_data:
+                windows = str(plist_data.get("endo_previous_run_context.windows") or "")
             raw_alive = plist_data.get("endo_previous_run_alive_at") or plist_data.get("endo_previous_run_main_alive_at")
             if raw_alive is not None:
                 alive_ts = float(raw_alive)
@@ -400,6 +706,7 @@ def _read_macos_run_prefs(prefs_path: Optional[pathlib.Path]) -> Optional[Dict[s
         "agent_activity": (activity or "idle").strip().lower(),
         "voice_call": voice_call,
         "node_commands": node_cmds,
+        "windows": (windows or "").strip(),
     }
 
 
@@ -417,21 +724,26 @@ def map_agent_activity(
     voice_call: Any = None,
     node_commands: Any = None,
 ) -> Tuple[str, str]:
-    """Map native Muse context.agent_activity to (rpc_mode, state_label)."""
-    act = (agent_activity or "").strip().lower()
-    if act == "working":
-        return ("working", "")
-    if act in ("responding", "composing", "streaming"):
+    """Map native Muse context.agent_activity (including ';'-joined multi-chat states) to (mode, state)."""
+    raw = (agent_activity or "").strip().lower()
+    tokens = [t.strip() for t in raw.replace(",", ";").split(";") if t.strip()]
+    if not tokens:
+        tokens = ["idle"]
+
+    token_set = set(tokens)
+    if token_set & {"responding", "composing", "streaming"}:
         return ("chatting", "")
-    if act == "compacting":
-        return ("working", "Thinking...")
-    if act == "making_something":
+    if "making_something" in token_set:
         return ("learning", "Making something")
-    if act == "waiting_for_subagents":
-        return ("waiting", "Waiting for subagents")
-    if act in ("needs_approval", "pending_user_confirmation", "background_pending_user_confirmation"):
+    if "working" in token_set:
+        return ("working", "")
+    if "compacting" in token_set:
+        return ("working", "Thinking...")
+    if token_set & {"needs_approval", "pending_user_confirmation", "background_pending_user_confirmation"}:
         return ("approval", "Waiting for approval")
-    if act in IDLE_TOKENS:
+    if "waiting_for_subagents" in token_set:
+        return ("waiting", "Waiting for subagents")
+    if all(tok in IDLE_TOKENS for tok in token_set):
         if _is_active_context_value(voice_call):
             return ("chatting", "In voice call")
         if _is_active_context_value(node_commands):
@@ -590,14 +902,18 @@ def atomic_write_json(path: pathlib.Path, payload: Dict[str, Any]) -> None:
 
 
 class MuseActivityTracker:
-    """Stateful Muse-only activity detector with 35-second 'done' hold."""
+    """Stateful Muse-only activity detector with 35-second 'done' hold & side-chat awareness."""
 
     def __init__(self) -> None:
         self._was_busy = False
         self._last_task = ""
+        self._last_chat_kind = ""
+        self._last_chat_title = ""
         self._done_until = 0.0
         self._transcript_cache_sig: Optional[Tuple[int, int]] = None
         self._transcript_cache_val: Tuple[bool, str, Optional[float]] = (False, "", None)
+        self._chat_ui_at = 0.0
+        self._chat_ui_cached: Dict[str, Any] = {"trusted": True, "chat_kind": "", "chat_title": ""}
         self._seed_from_status_file()
 
     def _seed_from_status_file(self) -> None:
@@ -655,8 +971,34 @@ class MuseActivityTracker:
             return (True, False)
         return (False, False)
 
-    def poll(self, now: Optional[float] = None) -> Dict[str, Any]:
-        """Inspect Muse's native files once and return a complete diagnostic snapshot."""
+    def _inspect_chat_ui(
+        self,
+        pids: List[int],
+        windows_hint: str,
+        now: float,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        if sys.platform == "darwin" and windows_hint.lower() == "none":
+            return {"trusted": _MAC_AX.is_trusted(False), "chat_kind": "", "chat_title": ""}
+        ttl = WIN_CHAT_UI_CACHE_SECONDS if sys.platform == "win32" else CHAT_UI_CACHE_SECONDS
+        if not force and (now - self._chat_ui_at) < ttl:
+            return self._chat_ui_cached
+        if sys.platform == "darwin":
+            info = _MAC_AX.read_active_chat(pids[0]) if pids else {"trusted": False, "chat_kind": "", "chat_title": ""}
+        elif sys.platform == "win32":
+            info = _read_windows_active_chat(pids)
+        else:
+            info = {"trusted": True, "chat_kind": "", "chat_title": ""}
+        self._chat_ui_cached = info
+        self._chat_ui_at = now
+        return info
+
+    def poll(
+        self,
+        now: Optional[float] = None,
+        include_chat_ui: bool = True,
+    ) -> Dict[str, Any]:
+        """Inspect Muse's native state once and return a complete diagnostic snapshot."""
         now_ts = now if now is not None else time.time()
         pids = get_muse_pids()
         running = bool(pids)
@@ -678,6 +1020,7 @@ class MuseActivityTracker:
         has_run_signal = run_state is not None
         run_activity = (run_state or {}).get("agent_activity", "") if running else ""
         run_phase = (run_state or {}).get("phase", "") if running else ""
+        windows_hint = str((run_state or {}).get("windows") or "") if running else ""
 
         transcript_busy, transcript_pending = (
             self._inspect_transcript(paths["transcript"], now_ts, has_run_signal)
@@ -688,6 +1031,9 @@ class MuseActivityTracker:
 
         if not running:
             self._was_busy = False
+            self._last_task = ""
+            self._last_chat_kind = ""
+            self._last_chat_title = ""
             self._done_until = 0.0
             return {
                 "running": False,
@@ -700,6 +1046,9 @@ class MuseActivityTracker:
                 "run_activity": "",
                 "run_phase": "",
                 "transcript_streaming": False,
+                "accessibility_trusted": is_accessibility_trusted(False),
+                "chat_kind": "",
+                "chat_title": "",
                 "mode": "idle",
                 "task": "",
                 "state": "",
@@ -740,9 +1089,27 @@ class MuseActivityTracker:
             state_label = ""
             remote_flag = True
 
+        ax_trusted = is_accessibility_trusted(False)
+        chat_kind = ""
+        chat_title = ""
+        if include_chat_ui and not remote_flag and (mode in BUSY_MODES or self._was_busy):
+            ui_info = self._inspect_chat_ui(pids, windows_hint, now_ts)
+            ax_trusted = bool(ui_info.get("trusted", ax_trusted))
+            chat_kind = str(ui_info.get("chat_kind") or "")
+            chat_title = str(ui_info.get("chat_title") or "")
+        elif transcript_busy and not chat_kind:
+            chat_kind = "main"
+            chat_title = "Main chat"
+
         if mode in BUSY_MODES:
             self._was_busy = True
             self._last_task = task
+            if chat_kind:
+                self._last_chat_kind = chat_kind
+                self._last_chat_title = chat_title
+            elif self._last_chat_kind:
+                chat_kind = self._last_chat_kind
+                chat_title = self._last_chat_title
             self._done_until = 0.0
         else:
             if self._was_busy:
@@ -751,7 +1118,12 @@ class MuseActivityTracker:
             if now_ts < self._done_until:
                 mode = "done"
                 task = self._last_task
+                chat_kind = self._last_chat_kind
+                chat_title = self._last_chat_title
                 state_label = ""
+            else:
+                self._last_chat_kind = ""
+                self._last_chat_title = ""
 
         explicit = live_activity(now_ts)
         details_label = ""
@@ -772,6 +1144,9 @@ class MuseActivityTracker:
             "run_activity": run_activity or "idle",
             "run_phase": run_phase,
             "transcript_streaming": transcript_busy,
+            "accessibility_trusted": ax_trusted,
+            "chat_kind": chat_kind,
+            "chat_title": chat_title,
             "mode": mode,
             "task": task,
             "state": state_label,
@@ -784,9 +1159,34 @@ class MuseActivityTracker:
 
 
 def main() -> None:
+    args = sys.argv[1:]
+    if "--request-accessibility" in args:
+        trusted = is_accessibility_trusted(prompt=True)
+        print(
+            json.dumps(
+                {
+                    "executable": sys.executable,
+                    "accessibility_trusted": trusted,
+                    "hint": (
+                        "Accessibility is enabled."
+                        if trusted
+                        else "Approve Python in System Settings -> Privacy & Security -> Accessibility, then reload the LaunchAgent."
+                    ),
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+        return
+
     tracker = MuseActivityTracker()
-    if "--once" in sys.argv[1:]:
-        snap = tracker.poll()
+    if "--once" in args:
+        snap = tracker.poll(include_chat_ui=True)
+        if not snap["chat_kind"] and snap["running"]:
+            ui = tracker._inspect_chat_ui(snap["pids"], "", time.time(), force=True)
+            snap["accessibility_trusted"] = bool(ui.get("trusted", snap["accessibility_trusted"]))
+            snap["chat_kind"] = str(ui.get("chat_kind") or "")
+            snap["chat_title"] = str(ui.get("chat_title") or "")
         print(json.dumps(snap, indent=2), flush=True)
         return
 
@@ -799,11 +1199,11 @@ def main() -> None:
             current: Dict[str, Any] = {}
             if STATUS_FILE.is_file():
                 try:
-                    current = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+                    current = json.loads(STATUS_FILE.read_text(encoding="utf-8-sig"))
                 except Exception:
                     current = {}
 
-            snap = tracker.poll(now)
+            snap = tracker.poll(now, include_chat_ui=False)
             state: Dict[str, Any] = {
                 "mode": snap["mode"],
                 "task": snap["task"],

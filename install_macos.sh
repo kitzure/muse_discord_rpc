@@ -27,7 +27,7 @@ fi
 
 # Prefer Homebrew / real Python 3 over Apple shim when available
 PYTHON_BIN="$(command -v python3 || true)"
-for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+for cand in /opt/homebrew/bin/python3 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 /usr/local/bin/python3 /usr/bin/python3; do
   if [[ -x "$cand" ]]; then
     PYTHON_BIN="$cand"
     break
