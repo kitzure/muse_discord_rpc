@@ -462,21 +462,22 @@ class _MacAXChatReader:
             return False
         if not prompt:
             return bool(self._ax.AXIsProcessTrusted())
+        opts = None
         try:
             cf = self._cf
-            key = cf.CFStringCreateWithCString(None, b"AXTrustedCheckOptionPrompt", self.K_UTF8)
+            k_prompt = ctypes.c_void_p.in_dll(self._ax, "kAXTrustedCheckOptionPrompt")
             k_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue")
-            keys = (ctypes.c_void_p * 1)(key)
-            vals = (ctypes.c_void_p * 1)(k_true)
-            opts = cf.CFDictionaryCreate(None, keys, vals, 1, None, None)
-            trusted = bool(self._ax.AXIsProcessTrustedWithOptions(opts))
-            if opts:
-                cf.CFRelease(opts)
-            if key:
-                cf.CFRelease(key)
-            return trusted
+            key_cb = ctypes.addressof(ctypes.c_byte.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"))
+            val_cb = ctypes.addressof(ctypes.c_byte.in_dll(cf, "kCFTypeDictionaryValueCallBacks"))
+            keys = (ctypes.c_void_p * 1)(k_prompt.value)
+            vals = (ctypes.c_void_p * 1)(k_true.value)
+            opts = cf.CFDictionaryCreate(None, keys, vals, 1, key_cb, val_cb)
+            return bool(self._ax.AXIsProcessTrustedWithOptions(opts))
         except Exception:
             return bool(self._ax.AXIsProcessTrusted())
+        finally:
+            if opts:
+                self._cf.CFRelease(opts)
 
     def _copy_attr(self, elem: int, attr: str) -> Optional[int]:
         cf = self._cf
@@ -1158,25 +1159,86 @@ class MuseActivityTracker:
         return result
 
 
+def _request_accessibility_via_launchd() -> Dict[str, Any]:
+    """Trigger the macOS Accessibility prompt from launchd so Python.app (not Terminal) is registered."""
+    if sys.platform != "darwin":
+        return {"executable": sys.executable, "accessibility_trusted": True, "hint": "Not required on this OS."}
+    import tempfile
+
+    tmp_dir = pathlib.Path(tempfile.gettempdir())
+    plist_path = tmp_dir / f"com.muse.rpc.axprompt.{os.getpid()}.plist"
+    out_path = tmp_dir / f"com.muse.rpc.axprompt.{os.getpid()}.json"
+    label = f"com.muse.rpc.axprompt.{os.getpid()}"
+    plist_obj = {
+        "Label": label,
+        "ProgramArguments": [
+            sys.executable,
+            str(pathlib.Path(__file__).resolve()),
+            "--request-accessibility-direct",
+            str(out_path),
+        ],
+        "RunAtLoad": True,
+    }
+    try:
+        with open(plist_path, "wb") as handle:
+            plistlib.dump(plist_obj, handle)
+        subprocess.run(["launchctl", "load", str(plist_path)], capture_output=True, timeout=5)
+        deadline = time.time() + 4.0
+        while time.time() < deadline and not out_path.is_file():
+            time.sleep(0.1)
+        if out_path.is_file():
+            return json.loads(out_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        pass
+    finally:
+        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, timeout=5)
+        for p in (plist_path, out_path):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+    trusted = is_accessibility_trusted(prompt=True)
+    return {
+        "executable": sys.executable,
+        "accessibility_trusted": trusted,
+        "hint": (
+            "Accessibility is enabled."
+            if trusted
+            else "Toggle Python ON in System Settings -> Privacy & Security -> Accessibility."
+        ),
+    }
+
+
 def main() -> None:
     args = sys.argv[1:]
-    if "--request-accessibility" in args:
+    if "--request-accessibility-direct" in args:
         trusted = is_accessibility_trusted(prompt=True)
-        print(
-            json.dumps(
-                {
-                    "executable": sys.executable,
-                    "accessibility_trusted": trusted,
-                    "hint": (
-                        "Accessibility is enabled."
-                        if trusted
-                        else "Approve Python in System Settings -> Privacy & Security -> Accessibility, then reload the LaunchAgent."
-                    ),
-                },
-                indent=2,
+        payload = {
+            "executable": sys.executable,
+            "real_executable": os.path.realpath(sys.executable),
+            "accessibility_trusted": trusted,
+            "hint": (
+                "Accessibility is enabled for background LaunchAgent."
+                if trusted
+                else "Toggle 'Python' ON in System Settings -> Privacy & Security -> Accessibility (no restart needed)."
             ),
-            flush=True,
-        )
+        }
+        idx = args.index("--request-accessibility-direct")
+        if idx + 1 < len(args):
+            atomic_write_json(pathlib.Path(args[idx + 1]), payload)
+        else:
+            print(json.dumps(payload, indent=2), flush=True)
+        return
+
+    if "--request-accessibility" in args:
+        payload = _request_accessibility_via_launchd()
+        if not payload.get("accessibility_trusted") and sys.platform == "darwin":
+            subprocess.run(
+                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+                capture_output=True,
+                timeout=5,
+            )
+        print(json.dumps(payload, indent=2), flush=True)
         return
 
     tracker = MuseActivityTracker()
