@@ -1,41 +1,52 @@
-# Muse AI — Discord Rich Presence
+# Muse AI — Discord Rich Presence (macOS & Windows)
 
-Shows what Muse is doing, right on your Discord profile, while `Muse.app` is open on your Mac.
+Shows what Muse is doing on your Discord profile while **Muse** is open on your **Mac** (`Muse.app`) or **Windows PC** (`Muse.Root.exe`), and clears automatically when Muse closes.
 
 ```text
 Playing Muse AI
-Working on SoundSense
-Since 10:17 HKT
+Working with Muse AI
+Waiting for subagents - since 10:17 HKT
 ```
 
 ![Muse AI Rich Presence on Discord](card-hkt.png)
 
-The big image is the animated Muse avatar for the current mode, with the blue Muse logo in the corner badge. No image uploads needed — everything is served from this repo.
+- **Strictly Muse-only:** Driven exclusively by Muse's own native run-state and transcript files — **never** hijacked by Claude Code, Antigravity, Codex, Xcode, VS Code, or local terminal builds.
+- **Static when idle, animated when busy:** Shows a still avatar while Ready / Idle / Sleeping, and switches to looping animated GIFs whenever Muse is working, responding, making something, waiting on subagents, awaiting approval, or celebrating a finished turn.
+- **Zero asset uploads needed:** Both the large activity avatars and the blue Muse corner badge (`muse-logo.png`) are served directly over HTTPS from this repository.
 
-## Modes
+## Modes & Native Signals
 
-| Mode | Card text | Avatar |
-|---|---|---|
-| `working` | Working on `<project>` | at the laptop |
-| `learning` | Learning: `<topic>` | making something |
-| `done` | Finished: `<project>` | level up |
-| `idle` | Chatting with Muse AI | waiting, then Idle → Sleeping |
+| Native Muse `agent_activity` | RPC Mode | Default Card State | Public Avatar (`assets/avatar/activities/`) |
+|---|---|---|---|
+| `idle` | `idle` | `Ready` → `Idle` (5m) → `Sleeping...` (10m) | `stills/muse-avatar-idle.png` *(static)* |
+| `working` | `working` | `Since HH:MM <TZ>` (or `Working on <task>`) | `muse-avatar-working.gif` *(animated)* |
+| `compacting` | `working` | `Thinking... - since HH:MM <TZ>` | `muse-avatar-working.gif` *(animated)* |
+| `responding` / `composing` | `chatting` | `Responding...` | `muse-avatar-working.gif` *(animated)* |
+| `making_something` | `learning` | `Making something - since HH:MM <TZ>` | `muse-avatar-making-something.gif` *(animated)* |
+| `waiting_for_subagents` | `waiting` | `Waiting for subagents - since HH:MM <TZ>` | `muse-avatar-waiting-for-subagents.gif` *(animated)* |
+| `needs_approval` | `approval` | `Waiting for approval - since HH:MM <TZ>` | `muse-avatar-connecting.gif` *(animated)* |
+| busy → `idle` / turn finished (35s) | `done` | `Done - since HH:MM <TZ>` (`Finished!`) | `muse-avatar-milestone-level-up.gif` *(animated)* |
 
-Idle has three levels: **Ready** when the app is open and waiting, **Idle** after 5 minutes without input, **Sleeping** after 10.
+`auto_idle` (`Idle` after 5 minutes without keyboard/mouse input, `Sleeping...` after 10 minutes) applies **only** when Muse itself is `idle`, so stepping away from the keyboard never cuts off active Muse tasks or background subagents.
 
-## How it works
+### How Muse-Only Detection Works
 
-Muse has no Rich Presence of its own, and no API that reports what it is doing. This is a small Python helper that watches for `Muse.app`, connects to the Discord desktop app on the same Mac, and publishes the card.
+`muse_rpc.py` runs `MuseActivityTracker` built-in (polling every 5s and sending `SET_ACTIVITY` to Discord only when the payload changes, plus a 120s keepalive):
 
-Because the app exposes nothing, the status comes from `~/muse-discord-rpc/status.json`. You can write it yourself, let the assistant write it, or use the automatic tracker below.
+- **Windows (`Facebook.Muse` / `Muse.Root.exe`):** Reads `LocalState\run.json` (`context.agent_activity`, `voice_call`, `node_commands`) and `LocalState\logs\debug.jsonl` (`[Chat] task_status` and turn-finished events) across Main chat, side chats, cloud tools, and subagents.
+- **macOS (`Muse.app` / `com.meta.endo`):** Reads `com.meta.endo` live preferences (`endo_previous_run_context.agent_activity`, `voice_call`, `node_commands` via CoreFoundation / `~/Library/Preferences/com.meta.endo.plist`) plus `~/Library/Caches/com.meta.endo/HatchEmbedDurableCache/chat-main-transcript.json` (`isTextStreaming`).
 
-## Install
+## Quick Start
 
-**1. Create a Discord application** — [discord.com/developers/applications](https://discord.com/developers/applications) → *New Application* → copy the **Application ID** from General Information. No bot or token is needed.
+### 1. Create a Discord Application (2 minutes, once)
 
-The application name becomes the card's title line (`Muse AI`). It is read from Discord at startup, so renaming the application is enough — no code edit. The text inside the card uses the bot's own name instead; see [Names](#names).
+1. Open [discord.com/developers/applications](https://discord.com/developers/applications) → **New Application**.
+2. Name it `Muse AI` (Discord displays the application name as the Rich Presence title).
+3. Copy the **Application ID** from **General Information**. No bot token and no Art Asset uploads are required.
 
-**2. Get the files**
+### 2. Install & Configure (`~/.muse-rpc.json`)
+
+Clone the repo and install dependencies:
 
 ```bash
 git clone https://github.com/kitzure/muse_discord_rpc.git ~/muse-discord-rpc
@@ -43,124 +54,113 @@ cd ~/muse-discord-rpc
 pip3 install pypresence psutil
 ```
 
-**3. Point it at your application**
+Create `~/.muse-rpc.json` (kept outside git so personal settings work identically on macOS and Windows):
 
-```bash
-export DISCORD_MUSE_CLIENT_ID="123456789012345678"
+```json
+{
+  "client_id": "YOUR_APPLICATION_ID_HERE"
+}
 ```
 
-**4. Try it**
+Optional fields in `~/.muse-rpc.json`:
 
-```bash
-python3 muse_rpc.py            # Ctrl+C to stop
-python3 set_status.py working "My project"
+```json
+{
+  "client_id": "YOUR_APPLICATION_ID_HERE",
+  "bot_name": "Muse AI",
+  "timezone": "HKT",
+  "idle_static": true,
+  "clear_when_idle": false,
+  "small_image": "https://raw.githubusercontent.com/kitzure/muse_discord_rpc/main/muse-logo.png",
+  "images": {
+    "idle": "https://example.com/custom-idle.png",
+    "working": "https://example.com/custom-working.gif"
+  }
+}
 ```
 
-**5. Start it on login**
+*(You can also pass `DISCORD_MUSE_CLIENT_ID` via environment variable instead of `client_id`.)*
+
+### 3. Auto-Start on Login
+
+#### Windows (Silent `pythonw.exe` background service)
+
+Run in PowerShell from the cloned folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
+```
+
+- When elevated (Administrator), registers the `MuseDiscordRPC` logon Scheduled Task.
+- When non-admin, creates a Startup folder `.lnk` launching `pythonw.exe muse_rpc.py` directly (zero `cmd.exe` window flash).
+- To uninstall: `powershell -ExecutionPolicy Bypass -File .\install_windows.ps1 -Uninstall`
+
+#### macOS (LaunchAgent)
+
+Because `muse_rpc.py` includes `MuseActivityTracker` built-in, only a single LaunchAgent (`com.muse-discord-rpc.plist`) is needed:
 
 ```bash
 cp com.muse-discord-rpc.plist ~/Library/LaunchAgents/
-# edit the plist: your user name and Application ID
+# Edit ~/Library/LaunchAgents/com.muse-discord-rpc.plist to set YOURNAME (and optional DISCORD_MUSE_CLIENT_ID)
 launchctl load ~/Library/LaunchAgents/com.muse-discord-rpc.plist
 ```
 
-## Automatic tracking (recommended)
-
-`muse_activity.py` fills `status.json` from what the Mac is actually doing, so nobody has to write it by hand:
-
-- **working** — code or project files changed in the last 30 seconds
-- **learning** — notes, docs, PDFs or training material changed instead
-- **done** — work stopped 0–45 seconds ago, keeps the project name
-- **idle** — no keyboard/mouse for 90 seconds
-- **chatting** — Muse's own transcript cache says a reply is streaming or a turn is pending
-
-It polls every 10 seconds, reads idle time from `ioreg`, and walks `~/Developer`, `~/Documents` and `~/Desktop` for the newest touched file, naming the **git/Xcode project** rather than the file's sub-folder. `chatting` needs no CPU sampling: `~/Library/Caches/com.meta.endo/HatchEmbedDurableCache/chat-main-transcript.json` carries an `isTextStreaming` flag, so the app says when it is answering.
-
-Two rules keep it honest:
-
-- **Muse-only** — if `Muse.app` is not running, the card reports idle, whatever else is happening on the machine.
-- **Manual wins** — a `set_status.py` call overrides the tracker for 30 minutes.
+## Diagnostics & Live Testing
 
 ```bash
-python3 muse_activity.py       # run in the foreground to test
-cp com.muse-activity.plist ~/Library/LaunchAgents/
-# edit the plist: replace YOURNAME with your macOS user name
+# Inspect detected Muse processes, native paths, and live agent_activity once
+python3 muse_activity.py --once
+python3 muse_rpc.py --once
+
+# Push a specific mode to Discord for N seconds to verify GIF playback
+python3 muse_rpc.py --test-mode working 15
+python3 muse_rpc.py --test-mode idle 10
 ```
 
-Logs: `~/muse-discord-rpc/activity.log`.
+> **Discord Animated GIF Settings:** If GIFs appear frozen in Discord desktop, make sure Discord is focused and check **User Settings → Accessibility**:
+> - **Enable Reduced Motion** = **OFF**
+> - **Automatically play GIFs when Discord is focused** = **ON**
 
-## Live activity line
+## Manual Overrides (Optional)
 
-Show what a task is doing under the project name:
+Override automatic detection temporarily from the CLI or an assistant task:
 
 ```bash
-python3 set_activity.py "Checking 42 listings..." 300   # 5 minutes
-python3 set_activity.py clear                           # back to automatic
+python3 set_status.py working "SoundSense Round 4"
+python3 set_status.py learning "Kotlin coroutines"
+python3 set_status.py waiting "Parallel research"
+python3 set_status.py approval "Deploy confirmation"
+python3 set_status.py done "SoundSense Round 4"
+python3 set_status.py idle                         # return to automatic detection
+
+# Set only the second card line for N seconds (default 120s)
+python3 set_activity.py "Comparing 12 listings..." 300
+python3 set_activity.py clear
 ```
 
-It also recognises long-running tools on its own — `Building...`, `Running tests...`, `Installing...`, `Processing video...`, `Compiling...`.
+## Persona Name & Timezone Detection
 
-## Names
-
-Two names appear on the card, and both are detected, never hard-coded:
-
-| Where | Source |
-|---|---|
-| Title line (`Muse AI`) | the application's name in the Developer Portal |
-| Card text (`Chatting with Muse AI`) | the name in Muse's own identity settings, then the bot user's `global_name`/`username`, then the application name |
-
-The persona name comes from `~/Library/Preferences/com.meta.endo.plist` (`hatch_identity_cache`), re-read once a minute — rename yourself in Muse and the card follows, no edit and no restart.
-
-To pin a name instead:
-
-```bash
-echo "Your Name" > ~/.muse-bot-name    # wins over detection
-```
-
-`~/.muse-app-name` caches the application name; delete either file to fall back to detection.
-
-## Timezone label
-
-The time reads `Since 10:17 HKT` — a short zone name when one exists, otherwise a readable name like `Hong Kong Standard Time`. A raw `UTC+0800` is never shown.
-
-The zone comes from the system settings. To override it:
-
-```bash
-echo HKT > ~/.muse-timezone
-```
-
-## Remote work (optional)
-
-If you run a coding agent on another machine and want the card to follow it, write `~/muse-discord-rpc/remote.json`:
-
-```json
-{"mode": "working", "task": "SoundSense", "state": "Editing files",
- "updated": 1795744927, "ttl": 90, "remote": true}
-```
-
-`remote: true` stops the local idle timer from clearing the card while that Mac sits untouched, and the entry expires on its own after `ttl` seconds.
-
-## Known limits
-
-- **No window titles.** macOS hides them without Accessibility permission, and `lsappinfo` returns no bundle name for some Electron apps, so activity comes from files and idle time.
-- **Privacy protection hides folders.** Background agents cannot read `~/Documents` or `~/Desktop` until **Full Disk Access** is granted. The tracker logs `roots={...} denied={...}` each cycle; `Operation not permitted` means the folder is hidden. Grant it to the interpreter that actually runs the script — the Apple shim `/usr/bin/python3` does not pick up a grant, so point the plist at the real binary (e.g. `/opt/homebrew/bin/python3.11`).
-- **Desktop Discord only.** Rich Presence does not work from the web client.
+- **Persona name:** Resolved in order from `bot_name` in `~/.muse-rpc.json` → `~/.muse-bot-name` → Muse's native identity cache (`com.meta.endo.plist` `hatch_identity_cache` / `avatar-manifest.json`) → Discord application name.
+- **Timezone label:** Resolved from `timezone` in `~/.muse-rpc.json` → `~/.muse-timezone` → system timezone short label (e.g. `HKT`, `PST`, never raw numeric `UTC+0800`).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `muse_rpc.py` | connects to Discord and publishes the card |
-| `set_status.py` | set mode + task by hand |
-| `muse_activity.py` | automatic working/learning/done/idle |
-| `set_activity.py` | live second line for a running task |
-| `com.muse-discord-rpc.plist` | LaunchAgent for the RPC helper |
-| `com.muse-activity.plist` | LaunchAgent for the activity tracker |
-| `muse-logo.png`, `assets/` | hosted card images |
+| `muse_rpc.py` | Cross-platform Discord RPC daemon with built-in `MuseActivityTracker`, `~/.muse-rpc.json`, `--once`, and `--test-mode` |
+| `muse_activity.py` | Cross-platform strictly Muse-only signal detector (`MuseActivityTracker`, `--once` CLI, optional standalone watcher) |
+| `set_status.py` | Atomic manual mode override (`idle`, `working`, `learning`, `chatting`, `waiting`, `approval`, `done`) |
+| `set_activity.py` | Atomic temporary second-line override (`activity.json`) |
+| `install_windows.ps1` | Silent Windows installer (`pythonw.exe` Scheduled Task or Startup `.lnk`) |
+| `com.muse-discord-rpc.plist` | macOS LaunchAgent template for `muse_rpc.py` |
+| `com.muse-activity.plist` | Optional macOS LaunchAgent template for standalone `muse_activity.py` |
+| `muse-logo.png`, `assets/` | Hosted official Muse corner badge, static stills, and animated activity GIFs |
 
 ## Requirements
 
-macOS with Python 3.9+, the Discord desktop app running on the same Mac, and a free Discord Application ID.
+- macOS or Windows 10/11 with Python 3.9+ (`pip install pypresence psutil`)
+- Discord desktop app running on the same machine
+- A free Discord Application ID
 
 ## License
 

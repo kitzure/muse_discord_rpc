@@ -1,3 +1,9 @@
 .DS_Store
 __pycache__/
 *.pyc
+status.json
+status.json.tmp*
+activity.json
+activity.json.tmp*
+remote.json
+*.log
