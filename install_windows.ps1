@@ -10,7 +10,8 @@
     shortcut (.lnk) when running non-elevated.
 
 .PARAMETER ClientId
-    Your Discord Application ID from https://discord.com/developers/applications.
+    Optional custom Discord Application ID. Leave blank to use the built-in
+    public "Muse AI" Discord RPC application (zero Developer Portal setup).
 
 .PARAMETER Uninstall
     Stops running muse_rpc.py instances and removes the Scheduled Task / Startup shortcut.
@@ -80,19 +81,14 @@ if (Test-Path $ConfigPath) {
 if (-not $ClientId) {
     $ClientId = $env:DISCORD_MUSE_CLIENT_ID
 }
-if (-not $ClientId -and $Config.ContainsKey("client_id")) {
-    $ClientId = [string]$Config["client_id"]
+if ($ClientId -and $ClientId -ne "YOUR_APPLICATION_ID_HERE") {
+    $Config["client_id"] = $ClientId
+    $JsonOut = $Config | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText($ConfigPath, $JsonOut + "`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Host "Saved custom client_id to $ConfigPath"
+} else {
+    Write-Host "Using built-in 'Muse AI' Discord Application ID (no Developer Portal setup needed)."
 }
-if (-not $ClientId -or $ClientId -eq "YOUR_APPLICATION_ID_HERE") {
-    $ClientId = (Read-Host "Enter your Discord Application ID").Trim()
-}
-if (-not $ClientId) {
-    throw "A Discord Application ID is required."
-}
-
-$Config["client_id"] = $ClientId
-$Config | ConvertTo-Json -Depth 5 | Set-Content -Path $ConfigPath -Encoding UTF8
-Write-Host "Saved configuration to $ConfigPath"
 
 Stop-ExistingMuseRpc
 

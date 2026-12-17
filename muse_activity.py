@@ -338,7 +338,7 @@ def _read_run_json(path: Optional[pathlib.Path]) -> Optional[Dict[str, Any]]:
     if not path or not path.is_file():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             return None
         ctx = raw.get("context") if isinstance(raw.get("context"), dict) else {}
@@ -516,7 +516,7 @@ def remote_activity(now: Optional[float] = None) -> Dict[str, Any]:
     """Read optional remote.json while stripping untrusted free-form state/details."""
     now_ts = now if now is not None else time.time()
     try:
-        data = json.loads(REMOTE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(REMOTE_FILE.read_text(encoding="utf-8-sig"))
     except Exception:
         return {}
     if not isinstance(data, dict):
@@ -545,7 +545,7 @@ def live_activity(now: Optional[float] = None) -> Dict[str, str]:
     """Short-lived line set locally via set_activity.py (activity.json)."""
     now_ts = now if now is not None else time.time()
     try:
-        data = json.loads(ACTIVITY_FILE.read_text(encoding="utf-8"))
+        data = json.loads(ACTIVITY_FILE.read_text(encoding="utf-8-sig"))
     except Exception:
         return {}
     if not isinstance(data, dict):
@@ -602,7 +602,7 @@ class MuseActivityTracker:
 
     def _seed_from_status_file(self) -> None:
         try:
-            data = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+            data = json.loads(STATUS_FILE.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and data.get("source") == "auto":
                 updated = float(data.get("updated", 0))
                 age = time.time() - updated
@@ -625,7 +625,7 @@ class MuseActivityTracker:
             st = path.stat()
             sig = (st.st_mtime_ns, st.st_size)
             if sig != self._transcript_cache_sig:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
                 messages = raw.get("messagesById") or {}
                 order = raw.get("messageIds") or []
                 streaming = any(

@@ -58,6 +58,7 @@ KEEPALIVE_SECONDS = 120   # re-verify Discord IPC connection every 2 minutes
 IDLE_AFTER_SECONDS = 300  # 5 min input idle while Muse is idle -> "Idle"
 SLEEP_AFTER_SECONDS = 600 # 10 min input idle while Muse is idle -> "Sleeping..."
 
+DEFAULT_CLIENT_ID = "1575569727256793160"  # Shared public "Muse AI" Discord RPC app
 REPO_RAW_BASE = "https://raw.githubusercontent.com/kitzure/muse_discord_rpc/main"
 ASSET_BASE = f"{REPO_RAW_BASE}/assets/avatar/activities"
 DEFAULT_SMALL_IMAGE = f"{REPO_RAW_BASE}/muse-logo.png"
@@ -99,7 +100,7 @@ def load_user_config() -> Dict[str, Any]:
     """Load optional ~/.muse-rpc.json configuration."""
     try:
         if CONFIG_FILE.is_file():
-            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 return raw
     except Exception as exc:
@@ -109,7 +110,7 @@ def load_user_config() -> Dict[str, Any]:
 
 def _cached_text(path: pathlib.Path) -> str:
     try:
-        return path.read_text(encoding="utf-8").strip()
+        return path.read_text(encoding="utf-8-sig").strip()
     except Exception:
         return ""
 
@@ -182,7 +183,27 @@ def resolve_client_id(config: Dict[str, Any]) -> str:
     cfg_id = str(config.get("client_id") or "").strip()
     if cfg_id and cfg_id != "YOUR_APPLICATION_ID_HERE":
         return cfg_id
-    return "YOUR_APPLICATION_ID_HERE"
+    return DEFAULT_CLIENT_ID
+
+
+WINDOWS_TZ_SHORT = {
+    "China Standard Time": "CST",
+    "Taipei Standard Time": "CST",
+    "Hong Kong Standard Time": "HKT",
+    "Singapore Standard Time": "SGT",
+    "Tokyo Standard Time": "JST",
+    "Korea Standard Time": "KST",
+    "Pacific Standard Time": "PST",
+    "Pacific Daylight Time": "PDT",
+    "Eastern Standard Time": "EST",
+    "Eastern Daylight Time": "EDT",
+    "Central Standard Time": "CST",
+    "Central Daylight Time": "CDT",
+    "Mountain Standard Time": "MST",
+    "Mountain Daylight Time": "MDT",
+    "GMT Standard Time": "GMT",
+    "Greenwich Standard Time": "GMT",
+}
 
 
 def resolve_timezone(config: Dict[str, Any]) -> str:
@@ -206,7 +227,13 @@ def resolve_timezone(config: Dict[str, Any]) -> str:
         pass
 
     tz = (datetime.now().astimezone().tzname() or time.strftime("%Z") or "").strip()
+    if tz in WINDOWS_TZ_SHORT:
+        return WINDOWS_TZ_SHORT[tz]
     if tz and not any(tz.startswith(p) for p in ("+", "-", "UTC+", "UTC-", "GMT+", "GMT-")):
+        if len(tz) > 6 and " " in tz:
+            initials = "".join(w[0] for w in tz.split() if w and w[0].isalpha()).upper()
+            if 2 <= len(initials) <= 5:
+                return initials
         return tz
 
     try:
@@ -321,7 +348,7 @@ def read_status(
     status_data: Optional[Dict[str, Any]] = None
     if STATUS_FILE.is_file():
         try:
-            parsed = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+            parsed = json.loads(STATUS_FILE.read_text(encoding="utf-8-sig"))
             if isinstance(parsed, dict):
                 status_data = parsed
         except Exception:
@@ -494,7 +521,8 @@ def run_once_diagnostics() -> int:
     out = {
         "running": snap["running"],
         "pids": snap["pids"],
-        "client_id_configured": client_id != "YOUR_APPLICATION_ID_HERE",
+        "client_id_configured": bool(client_id and client_id != "YOUR_APPLICATION_ID_HERE"),
+        "using_default_client_id": client_id == DEFAULT_CLIENT_ID,
         "config_file": str(CONFIG_FILE) if CONFIG_FILE.is_file() else None,
         "bot_name": bot_name,
         "timezone": tz_label,
