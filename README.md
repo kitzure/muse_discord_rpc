@@ -72,7 +72,7 @@ chmod +x ./install_macos.sh
 
 | Native Muse `agent_activity` | RPC Mode | Default Card State | Public Avatar (`assets/avatar/activities/`) |
 |---|---|---|---|
-| `idle` | `idle` | `Ready` → `Idle` (5m) → `Sleeping...` (10m) | `stills/muse-avatar-idle.png` *(static)* |
+| `idle` | `idle` | `Ready` → `Idling...` (15m) → `Sleeping...` (30m) | `stills/muse-avatar-idle.png` *(static)* |
 | `working` | `working` | `Since HH:MM <TZ>` (or `Working on <task>`) | `muse-avatar-working.gif` *(animated)* |
 | `compacting` | `working` | `Thinking... - since HH:MM <TZ>` | `muse-avatar-working.gif` *(animated)* |
 | `responding` / `composing` | `chatting` | `Responding...` | `muse-avatar-working.gif` *(animated)* |
@@ -81,7 +81,7 @@ chmod +x ./install_macos.sh
 | `needs_approval` | `approval` | `Waiting for approval - since HH:MM <TZ>` | `muse-avatar-connecting.gif` *(animated)* |
 | busy → `idle` / turn finished (35s) | `done` | `Done - since HH:MM <TZ>` (`Finished!`) | `muse-avatar-milestone-level-up.gif` *(animated)* |
 
-`auto_idle` (`Idle` after 5 minutes without input, `Sleeping...` after 10 minutes) applies **only** when Muse itself is `idle`, so stepping away from the keyboard never cuts off active Muse tasks or background subagents.
+`auto_idle` (`Idling...` after 15 minutes without input, `Sleeping...` after 30 minutes — customizable via `idle_minutes` and `sleep_minutes` in `~/.muse-rpc.json`) applies **only** when Muse itself is `idle`, so stepping away from the keyboard never cuts off active Muse tasks or background subagents.
 
 ### How Muse-Only Detection Works
 
@@ -103,6 +103,9 @@ Works out of the box with zero config. Create `~/.muse-rpc.json` (kept outside g
   "timezone": "HKT",
   "chat_label": "title",
   "private_label": "Side chat",
+  "show_bot_step": true,
+  "idle_minutes": 15,
+  "sleep_minutes": 30,
   "idle_static": true,
   "clear_when_idle": false,
   "small_image": "https://raw.githubusercontent.com/kitzure/muse_discord_rpc/main/muse-logo.png",

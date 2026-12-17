@@ -15,7 +15,17 @@ OLD_ACTIVITY_PLIST="$HOME/Library/LaunchAgents/com.muse-activity.plist"
 CONFIG_PATH="$HOME/.muse-rpc.json"
 LOG_PATH="$HOME/muse-discord-rpc/rpc.log"
 
+unload_existing_plists() {
+  for p in "$HOME/Library/LaunchAgents"/*.plist; do
+    [[ -f "$p" ]] || continue
+    if grep -qE "muse_rpc\.py|muse_activity\.py" "$p" 2>/dev/null; then
+      launchctl unload -w "$p" 2>/dev/null || launchctl unload "$p" 2>/dev/null || true
+    fi
+  done
+}
+
 if [[ "${1:-}" == "--uninstall" ]]; then
+  unload_existing_plists
   launchctl unload "$PLIST_DST" 2>/dev/null || true
   launchctl unload "$OLD_ACTIVITY_PLIST" 2>/dev/null || true
   rm -f "$PLIST_DST"
@@ -66,7 +76,8 @@ fi
 
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/muse-discord-rpc"
 
-# Stop old activity watcher (muse_rpc.py has MuseActivityTracker built-in now)
+# Stop any previous Muse RPC / activity LaunchAgents so duplicate daemons never fight
+unload_existing_plists
 launchctl unload "$OLD_ACTIVITY_PLIST" 2>/dev/null || true
 launchctl unload "$PLIST_DST" 2>/dev/null || true
 pkill -f "muse_rpc\.py" 2>/dev/null || true

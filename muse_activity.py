@@ -57,6 +57,28 @@ IDLE_TOKENS = {"", "idle", "none", "null", "offline", "ready", "online"}
 INACTIVE_TOKENS = {"", "none", "null", "false", "0", "[]", "{}", "idle", "ended", "disconnected"}
 NAV_IGNORE_TITLES = {"side chats", "channels", "new side chat", "search", "side chat options"}
 NON_CHAT_URL_PARTS = ("/feed", "/ideas", "/goals", "/library", "/settings")
+GENERIC_BOT_STEPS = {
+    "",
+    "working",
+    "is working",
+    "thinking",
+    "thinking...",
+    "is thinking",
+    "responding",
+    "responding...",
+    "is responding",
+    "waiting for subagents",
+    "is waiting for subagents",
+    "waiting for approval",
+    "needs approval",
+    "making something",
+    "is making something",
+    "idle",
+    "ready",
+    "online",
+    "connecting",
+    "connected",
+}
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -98,9 +120,7 @@ def get_muse_pids() -> List[int]:
                 if name == "Muse" or "muse.app/contents/macos/muse" in low_exe:
                     pids.append(pid)
             elif sys.platform == "win32":
-                if low_name in ("muse.root.exe", "muse.exe") or (
-                    "facebook.muse" in low_exe and low_name.endswith(".exe")
-                ):
+                if low_name in ("muse.root.exe", "muse.exe"):
                     pids.append(pid)
             else:
                 if low_name in ("muse", "muse.root.exe", "muse.exe"):
@@ -341,6 +361,61 @@ class _MacCFPrefsReader:
 _MAC_PREFS = _MacCFPrefsReader()
 
 
+def _clean_single_line(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    first = text.splitlines()[0]
+    return " ".join(first.split())
+
+
+def _clean_browser_banner_step(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    s = " ".join(raw.replace("\ufffc", " ").split()).strip()
+    for prefix in ("Open browser task from banner:", "Stop task:"):
+        if s.lower().startswith(prefix.lower()):
+            s = s[len(prefix):].strip()
+    if "·" in s:
+        s = s.split("·", 1)[1].strip()
+    elif s.lower().startswith("browser."):
+        s = s[len("browser."):].strip()
+    elif s.lower().startswith("browser:"):
+        s = s[len("browser:"):].strip()
+    s = s.rstrip(".").strip()
+    if s.lower() in GENERIC_BOT_STEPS or s.lower() == "browser":
+        return ""
+    return s[:96]
+
+
+def clean_bot_step(
+    pill_raw: Optional[str],
+    banner_raw: Optional[str] = None,
+    ignore_name: Optional[str] = None,
+) -> str:
+    """Extract a concrete live bot action (e.g. 'Checking updated script') from UI text."""
+    ignore_set = {"muse", "muse ai"}
+    if ignore_name:
+        ignore_set.add(ignore_name.strip().lower())
+
+    if pill_raw:
+        for raw_line in pill_raw.replace("\ufffc", "\n").splitlines():
+            line = " ".join(raw_line.split()).strip()
+            line = line.lstrip("\u2318\u2022\u00b7-*— ").strip()
+            if not line:
+                continue
+            low = line.lower().rstrip(".")
+            if low in ignore_set or low in GENERIC_BOT_STEPS:
+                continue
+            if low.startswith("browser.") or "working ·" in low:
+                b_step = _clean_browser_banner_step(line)
+                if b_step:
+                    return b_step
+                continue
+            return line[:96]
+
+    return _clean_browser_banner_step(banner_raw)
+
+
 def parse_chat_signals(
     url: Optional[str],
     aria_current: Optional[str],
@@ -351,16 +426,16 @@ def parse_chat_signals(
     chat_kind is one of: 'side', 'main', 'channel', or ''.
     """
     clean_url = (url or "").strip()
-    clean_aria = (aria_current or "").strip()
-    clean_comp = (composer or "").strip()
+    clean_aria = _clean_single_line(aria_current)
+    clean_comp = _clean_single_line(composer)
 
     if clean_comp.startswith("Message in "):
-        title = clean_comp[len("Message in "):].strip()
+        title = _clean_single_line(clean_comp[len("Message in "):])
         if title:
             if title.lower() == "main chat":
                 return ("main", "Main chat")
             if "channel conversation" in title.lower():
-                ch = title.split(" Channel conversation")[0].strip() or "Channel"
+                ch = _clean_single_line(title.split(" Channel conversation")[0]) or "Channel"
                 return ("channel", ch)
             return ("side", title)
 
@@ -368,7 +443,7 @@ def parse_chat_signals(
         if clean_aria.lower() == "main chat":
             return ("main", "Main chat")
         if "channel conversation" in clean_aria.lower():
-            ch = clean_aria.split(" Channel conversation")[0].strip() or "Channel"
+            ch = _clean_single_line(clean_aria.split(" Channel conversation")[0]) or "Channel"
             return ("channel", ch)
         return ("side", clean_aria)
 
@@ -422,6 +497,13 @@ class _MacAXChatReader:
                 ctypes.POINTER(ctypes.c_void_p),
             ]
             ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+            ax.AXUIElementCopyParameterizedAttributeValue.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ax.AXUIElementCopyParameterizedAttributeValue.restype = ctypes.c_int32
 
             cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
             cf.CFStringCreateWithCString.restype = ctypes.c_void_p
@@ -518,20 +600,70 @@ class _MacAXChatReader:
         finally:
             self._cf.CFRelease(raw)
 
+    def _copy_param_attr(self, elem: int, attr: str, param: int) -> Optional[int]:
+        cf = self._cf
+        out = ctypes.c_void_p()
+        key = cf.CFStringCreateWithCString(None, attr.encode("utf-8"), self.K_UTF8)
+        if not key:
+            return None
+        try:
+            rc = self._ax.AXUIElementCopyParameterizedAttributeValue(elem, key, param, ctypes.byref(out))
+            return out.value if rc == 0 and out.value else None
+        finally:
+            cf.CFRelease(key)
+
+    def _text_via_markers(self, web_area: Optional[int], elem: int) -> Optional[str]:
+        if not web_area:
+            return None
+        rng = self._copy_param_attr(web_area, "AXTextMarkerRangeForUIElement", elem)
+        if not rng:
+            return None
+        try:
+            s_ref = self._copy_param_attr(web_area, "AXStringForTextMarkerRange", rng)
+            if not s_ref:
+                return None
+            try:
+                return self._to_str(s_ref)
+            finally:
+                self._cf.CFRelease(s_ref)
+        finally:
+            self._cf.CFRelease(rng)
+
+    def _has_dom_class(self, elem: int, target_cls: str) -> bool:
+        arr = self._copy_attr(elem, "AXDOMClassList")
+        if not arr:
+            return False
+        cf = self._cf
+        try:
+            count = cf.CFArrayGetCount(arr)
+            for idx in range(min(count, 32)):
+                item = cf.CFArrayGetValueAtIndex(arr, idx)
+                if item and self._to_str(item) == target_cls:
+                    return True
+            return False
+        finally:
+            cf.CFRelease(arr)
+
     def read_active_chat(self, pid: int) -> Dict[str, Any]:
         if not self.is_trusted(prompt=False):
-            return {"trusted": False, "chat_kind": "", "chat_title": ""}
+            return {"trusted": False, "chat_kind": "", "chat_title": "", "composer_busy": False, "bot_step": ""}
         cf = self._cf
         app = self._ax.AXUIElementCreateApplication(int(pid))
         if not app:
-            return {"trusted": True, "chat_kind": "", "chat_title": ""}
-        found: Dict[str, Optional[str]] = {"url": None, "aria_current": None, "composer": None}
+            return {"trusted": True, "chat_kind": "", "chat_title": "", "composer_busy": False, "bot_step": ""}
+        found: Dict[str, Any] = {
+            "url": None,
+            "aria_current": None,
+            "composer": None,
+            "composer_busy": False,
+            "pill_text": None,
+            "pill_name": None,
+            "banner_text": None,
+        }
         visited = [0]
 
-        def walk(el: int, in_side_nav: bool, depth: int) -> None:
-            if depth > 15 or visited[0] > 260:
-                return
-            if found["url"] and found["composer"] and found["aria_current"]:
+        def walk(el: int, web_area: Optional[int], in_side_nav: bool, depth: int) -> None:
+            if depth > 18 or visited[0] > 900:
                 return
             visited[0] += 1
             role = self._str_attr(el, "AXRole") or ""
@@ -541,11 +673,30 @@ class _MacAXChatReader:
                     return
                 if label == "Side chats":
                     in_side_nav = True
-            elif role == "AXWebArea" and not found["url"]:
-                found["url"] = self._str_attr(el, "AXURL")
-            elif role == "AXButton" and in_side_nav and not found["aria_current"]:
-                if self._str_attr(el, "AXARIACurrent") == "page":
-                    found["aria_current"] = self._str_attr(el, "AXTitle")
+                elif not found["banner_text"]:
+                    sub = self._str_attr(el, "AXSubrole") or ""
+                    if sub == "AXApplicationStatus" and web_area:
+                        status_txt = self._text_via_markers(web_area, el)
+                        if status_txt and status_txt.strip():
+                            found["banner_text"] = status_txt
+            elif role == "AXWebArea":
+                if web_area is None:
+                    web_area = el
+                if not found["url"]:
+                    found["url"] = self._str_attr(el, "AXURL")
+            elif role == "AXButton":
+                b_title = self._str_attr(el, "AXTitle") or self._str_attr(el, "AXDescription") or ""
+                low_b = b_title.strip().lower()
+                if low_b in ("stop", "stop generating", "stop response"):
+                    found["composer_busy"] = True
+                elif low_b.startswith("open browser task from banner:") and not found["banner_text"]:
+                    found["banner_text"] = b_title
+                elif in_side_nav and not found["aria_current"]:
+                    if self._str_attr(el, "AXARIACurrent") == "page":
+                        found["aria_current"] = b_title
+                elif not in_side_nav and not found["pill_text"] and web_area and self._has_dom_class(el, "rounded-18"):
+                    found["pill_name"] = b_title
+                    found["pill_text"] = self._text_via_markers(web_area, el)
             elif role == "AXTextArea" and not found["composer"]:
                 comp = (
                     self._str_attr(el, "AXTitle")
@@ -554,6 +705,9 @@ class _MacAXChatReader:
                 )
                 if comp:
                     found["composer"] = comp
+                val = self._str_attr(el, "AXValue") or ""
+                if val.strip() and val.strip() != (comp or "").strip():
+                    found["composer_busy"] = True
 
             arr = self._copy_attr(el, "AXChildren")
             if not arr:
@@ -563,7 +717,7 @@ class _MacAXChatReader:
                 for idx in range(min(count, 40)):
                     child = cf.CFArrayGetValueAtIndex(arr, idx)
                     if child:
-                        walk(child, in_side_nav, depth + 1)
+                        walk(child, web_area, in_side_nav, depth + 1)
             finally:
                 cf.CFRelease(arr)
 
@@ -574,17 +728,20 @@ class _MacAXChatReader:
                 for idx in range(min(w_count, 4)):
                     win = cf.CFArrayGetValueAtIndex(wins, idx)
                     if win:
-                        walk(win, False, 0)
+                        walk(win, None, False, 0)
         finally:
             if wins:
                 cf.CFRelease(wins)
             cf.CFRelease(app)
 
         kind, title = parse_chat_signals(found["url"], found["aria_current"], found["composer"])
+        step = clean_bot_step(found["pill_text"], found["banner_text"], found["pill_name"])
         return {
             "trusted": True,
             "chat_kind": kind,
             "chat_title": title,
+            "composer_busy": bool(found["composer_busy"]),
+            "bot_step": step,
         }
 
 
@@ -592,43 +749,83 @@ _MAC_AX = _MacAXChatReader()
 
 
 def _read_windows_active_chat(pids: List[int]) -> Dict[str, Any]:
-    """Query Muse.Root.exe's WebView2 UI Automation tree on Windows (no extra deps)."""
+    """Query Muse.Root.exe's WebView2 UI Automation tree via ControlViewWalker (skipping message history)."""
     if sys.platform != "win32" or not pids:
-        return {"trusted": True, "chat_kind": "", "chat_title": ""}
+        return {"trusted": True, "chat_kind": "", "chat_title": "", "composer_busy": False, "bot_step": ""}
     ps_script = (
         "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
         f"$pids=@({','.join(str(p) for p in pids)}); "
-        "$root=[System.Windows.Automation.AutomationElement]::RootElement; "
-        "$winCond=New-Object System.Windows.Automation.PropertyCondition("
-        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
-        "[System.Windows.Automation.ControlType]::Window); "
-        "$wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,$winCond); "
-        "$comp=''; $aria=''; "
-        "foreach($w in $wins){ "
-        "  if($pids -notcontains $w.Current.ProcessId -and $w.Current.Name -ne 'Muse'){ continue } "
-        "  $editCond=New-Object System.Windows.Automation.PropertyCondition("
-        "    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
-        "    [System.Windows.Automation.ControlType]::Edit); "
-        "  $edits=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$editCond); "
-        "  foreach($e in $edits){ if($e.Current.Name){ $comp=$e.Current.Name; if($comp -like 'Message in *'){ break } } } "
-        "  if($comp -like 'Message in *'){ break } "
+        "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker; "
+        "$ariaProp=[System.Windows.Automation.AutomationElementIdentifiers]::AriaPropertiesProperty; "
+        "$clsProp=[System.Windows.Automation.AutomationElementIdentifiers]::ClassNameProperty; "
+        "$script:comp=''; $script:aria=''; $script:busy=$false; $script:pill=''; $script:pillName=''; $script:banner=''; $script:vis=0; "
+        "function Walk($el,[bool]$inNav,[int]$d){ "
+        "  if(-not $el -or $d -gt 18 -or $script:vis -gt 900){ return } "
+        "  $script:vis++; "
+        "  $ct=$el.Current.ControlType; $nm=[string]$el.Current.Name; "
+        "  if($ct -eq [System.Windows.Automation.ControlType]::Group -or $ct -eq [System.Windows.Automation.ControlType]::Pane -or $ct -eq [System.Windows.Automation.ControlType]::Custom){ "
+        "    if($nm -eq 'Chat messages'){ return } "
+        "    if($nm -eq 'Side chats'){ $inNav=$true } "
+        "  } elseif($ct -eq [System.Windows.Automation.ControlType]::Edit){ "
+        "    if(-not $script:comp -and $nm){ "
+        "      $script:comp=$nm; "
+        "      try { $vp=$el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern); if($vp -and $vp.Current.Value -and $vp.Current.Value.Trim() -ne $nm.Trim()){ $script:busy=$true } } catch {} "
+        "    } "
+        "  } elseif($ct -eq [System.Windows.Automation.ControlType]::Button){ "
+        "    if($nm -in @('Stop','Stop generating','Stop response')){ $script:busy=$true } "
+        "    elseif($nm -like 'Open browser task from banner:*' -and -not $script:banner){ $script:banner=$nm } "
+        "    elseif($inNav -and -not $script:aria -and $nm){ "
+        "      $ap=[string]$el.GetCurrentPropertyValue($ariaProp); "
+        "      if($ap -match 'current=page'){ $script:aria=$nm } "
+        "    } elseif(-not $inNav -and -not $script:pill -and $nm){ "
+        "      $cls=[string]$el.GetCurrentPropertyValue($clsProp); "
+        "      $c=$walker.GetFirstChild($el); $lines=@(); "
+        "      while($c -and $lines.Count -lt 6){ if($c.Current.Name){ $lines+=[string]$c.Current.Name }; $c=$walker.GetNextSibling($c) }; "
+        "      if(($cls -match 'rounded-18' -and $lines.Count -ge 1) -or ($lines.Count -ge 2 -and $lines[0] -eq $nm)){ "
+        "        $script:pillName=$nm; $script:pill=($lines -join \"`n\") "
+        "      } "
+        "    } "
+        "  } elseif($ct -eq [System.Windows.Automation.ControlType]::StatusBar -and -not $script:banner -and $nm){ "
+        "    $script:banner=$nm "
+        "  } "
+        "  $ch=$walker.GetFirstChild($el); $i=0; "
+        "  while($ch -and $i -lt 45){ Walk $ch $inNav ($d+1); $ch=$walker.GetNextSibling($ch); $i++ } "
         "} "
-        "@{composer=$comp;aria_current=$aria} | ConvertTo-Json -Compress"
+        "$targets=@(); "
+        "foreach($p in (Get-Process -Id $pids -ErrorAction SilentlyContinue)){ "
+        "  if($p.MainWindowHandle -ne 0){ "
+        "    $ae=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle); "
+        "    if($ae){ $targets+=$ae } "
+        "  } "
+        "} "
+        "if($targets.Count -eq 0){ "
+        "  $c=$walker.GetFirstChild([System.Windows.Automation.AutomationElement]::RootElement); "
+        "  while($c){ if($pids -contains $c.Current.ProcessId -or $c.Current.Name -eq 'Muse'){ $targets+=$c }; $c=$walker.GetNextSibling($c) } "
+        "} "
+        "foreach($t in $targets){ Walk $t $false 0; if($script:comp -or $script:aria){ break } } "
+        "@{composer=$script:comp;aria_current=$script:aria;composer_busy=$script:busy;pill=$script:pill;pill_name=$script:pillName;banner=$script:banner} | ConvertTo-Json -Compress"
     )
     out = _run_cmd(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
         timeout=2.5,
     )
     if not out:
-        return {"trusted": True, "chat_kind": "", "chat_title": ""}
+        return {"trusted": True, "chat_kind": "", "chat_title": "", "composer_busy": False, "bot_step": ""}
     try:
         parsed = json.loads(out)
         if isinstance(parsed, dict):
             kind, title = parse_chat_signals(None, parsed.get("aria_current"), parsed.get("composer"))
-            return {"trusted": True, "chat_kind": kind, "chat_title": title}
+            step = clean_bot_step(parsed.get("pill"), parsed.get("banner"), parsed.get("pill_name"))
+            return {
+                "trusted": True,
+                "chat_kind": kind,
+                "chat_title": title,
+                "composer_busy": bool(parsed.get("composer_busy", False)),
+                "bot_step": step,
+            }
     except Exception:
         pass
-    return {"trusted": True, "chat_kind": "", "chat_title": ""}
+    return {"trusted": True, "chat_kind": "", "chat_title": "", "composer_busy": False, "bot_step": ""}
 
 
 def is_accessibility_trusted(prompt: bool = False) -> bool:
@@ -914,8 +1111,30 @@ class MuseActivityTracker:
         self._transcript_cache_sig: Optional[Tuple[int, int]] = None
         self._transcript_cache_val: Tuple[bool, str, Optional[float]] = (False, "", None)
         self._chat_ui_at = 0.0
-        self._chat_ui_cached: Dict[str, Any] = {"trusted": True, "chat_kind": "", "chat_title": ""}
+        self._chat_ui_cached: Dict[str, Any] = {
+            "trusted": True,
+            "chat_kind": "",
+            "chat_title": "",
+            "composer_busy": False,
+            "bot_step": "",
+        }
         self._seed_from_status_file()
+
+    def reset(self) -> None:
+        """Clear transient busy/done state when Muse closes."""
+        self._was_busy = False
+        self._last_task = ""
+        self._last_chat_kind = ""
+        self._last_chat_title = ""
+        self._done_until = 0.0
+        self._chat_ui_at = 0.0
+        self._chat_ui_cached = {
+            "trusted": True,
+            "chat_kind": "",
+            "chat_title": "",
+            "composer_busy": False,
+            "bot_step": "",
+        }
 
     def _seed_from_status_file(self) -> None:
         try:
@@ -1031,11 +1250,7 @@ class MuseActivityTracker:
         debug_evt = _read_debug_tail(paths["debug_log"]) if running else None
 
         if not running:
-            self._was_busy = False
-            self._last_task = ""
-            self._last_chat_kind = ""
-            self._last_chat_title = ""
-            self._done_until = 0.0
+            self.reset()
             return {
                 "running": False,
                 "pids": [],
@@ -1050,6 +1265,7 @@ class MuseActivityTracker:
                 "accessibility_trusted": is_accessibility_trusted(False),
                 "chat_kind": "",
                 "chat_title": "",
+                "bot_step": "",
                 "mode": "idle",
                 "task": "",
                 "state": "",
@@ -1093,19 +1309,54 @@ class MuseActivityTracker:
         ax_trusted = is_accessibility_trusted(False)
         chat_kind = ""
         chat_title = ""
+        composer_busy = False
+        bot_step = ""
         if include_chat_ui and not remote_flag and (mode in BUSY_MODES or self._was_busy):
             ui_info = self._inspect_chat_ui(pids, windows_hint, now_ts)
             ax_trusted = bool(ui_info.get("trusted", ax_trusted))
             chat_kind = str(ui_info.get("chat_kind") or "")
             chat_title = str(ui_info.get("chat_title") or "")
+            composer_busy = bool(ui_info.get("composer_busy", False))
+            bot_step = str(ui_info.get("bot_step") or "")
         elif transcript_busy and not chat_kind:
             chat_kind = "main"
             chat_title = "Main chat"
 
         if mode in BUSY_MODES:
+            just_started_busy = not self._was_busy
             self._was_busy = True
             self._last_task = task
-            if chat_kind:
+            # Keep the active side-chat title steady if user clicks over to read
+            # an idle Main chat or another idle side chat mid-run without typing/running there.
+            if (
+                chat_kind == "main"
+                and not transcript_busy
+                and self._last_chat_kind == "side"
+            ):
+                chat_kind = self._last_chat_kind
+                chat_title = self._last_chat_title
+                bot_step = ""
+            elif (
+                not just_started_busy
+                and self._last_chat_kind == "side"
+                and self._last_chat_title
+                and chat_kind == "side"
+                and chat_title
+                and chat_title != self._last_chat_title
+                and not composer_busy
+            ):
+                chat_kind = self._last_chat_kind
+                chat_title = self._last_chat_title
+                bot_step = ""
+            elif (
+                chat_kind == "side"
+                and not chat_title
+                and self._last_chat_kind == "side"
+                and self._last_chat_title
+            ):
+                # Keep known side-chat title if a transient DOM re-render only exposed /thread/ URL
+                chat_title = self._last_chat_title
+            elif chat_kind:
                 self._last_chat_kind = chat_kind
                 self._last_chat_title = chat_title
             elif self._last_chat_kind:
@@ -1113,6 +1364,7 @@ class MuseActivityTracker:
                 chat_title = self._last_chat_title
             self._done_until = 0.0
         else:
+            bot_step = ""
             if self._was_busy:
                 self._done_until = now_ts + DONE_WINDOW
                 self._was_busy = False
@@ -1148,6 +1400,7 @@ class MuseActivityTracker:
             "accessibility_trusted": ax_trusted,
             "chat_kind": chat_kind,
             "chat_title": chat_title,
+            "bot_step": bot_step,
             "mode": mode,
             "task": task,
             "state": state_label,
@@ -1249,6 +1502,7 @@ def main() -> None:
             snap["accessibility_trusted"] = bool(ui.get("trusted", snap["accessibility_trusted"]))
             snap["chat_kind"] = str(ui.get("chat_kind") or "")
             snap["chat_title"] = str(ui.get("chat_title") or "")
+            snap["bot_step"] = str(ui.get("bot_step") or "")
         print(json.dumps(snap, indent=2), flush=True)
         return
 

@@ -54,10 +54,10 @@ LOG_FILE = pathlib.Path(
     or (STATE_DIR / "rpc.log")
 ).expanduser()
 
-CHECK_INTERVAL = 5        # seconds between checks
-KEEPALIVE_SECONDS = 120   # re-verify Discord IPC connection every 2 minutes
-IDLE_AFTER_SECONDS = 300  # 5 min input idle while Muse is idle -> "Idle"
-SLEEP_AFTER_SECONDS = 600 # 10 min input idle while Muse is idle -> "Sleeping..."
+CHECK_INTERVAL = 5          # seconds between checks
+KEEPALIVE_SECONDS = 120     # re-verify Discord IPC connection every 2 minutes
+DEFAULT_IDLE_MINUTES = 15   # 15 min AFK while Muse is idle -> "Idling..."
+DEFAULT_SLEEP_MINUTES = 30  # 30 min AFK while Muse is idle -> "Sleeping..."
 
 DEFAULT_CLIENT_ID = "1575569727256793160"  # Shared public "Muse AI" Discord RPC app
 REPO_RAW_BASE = "https://raw.githubusercontent.com/kitzure/muse_discord_rpc/main"
@@ -135,6 +135,32 @@ def _cached_text(path: pathlib.Path) -> str:
         return ""
 
 
+def resolve_afk_thresholds(config: Dict[str, Any]) -> Tuple[float, float]:
+    """Return (idle_after_seconds, sleep_after_seconds) from config or 15m/30m defaults."""
+    try:
+        idle_m = float(config.get("idle_minutes", DEFAULT_IDLE_MINUTES))
+    except (TypeError, ValueError):
+        idle_m = float(DEFAULT_IDLE_MINUTES)
+    try:
+        sleep_m = float(config.get("sleep_minutes", DEFAULT_SLEEP_MINUTES))
+    except (TypeError, ValueError):
+        sleep_m = float(DEFAULT_SLEEP_MINUTES)
+    idle_s = max(60.0, idle_m * 60.0)
+    sleep_s = max(idle_s + 60.0, sleep_m * 60.0)
+    return (idle_s, sleep_s)
+
+
+def resolve_show_bot_step(config: Dict[str, Any], chat_label_mode: str) -> bool:
+    """Whether to display live bot tool/action steps (e.g. 'Checking updated script').
+
+    Defaults to True when chat_label is 'title', and False in 'private' or 'off'
+    modes so private work never leaks step details unless explicitly enabled.
+    """
+    if "show_bot_step" in config:
+        return bool(config.get("show_bot_step"))
+    return chat_label_mode == "title"
+
+
 def resolve_chat_label_mode(config: Dict[str, Any]) -> str:
     """Resolve side-chat display policy: 'title', 'private', or 'off'."""
     raw: Any = os.environ.get("MUSE_RPC_CHAT_LABEL", "").strip()
@@ -182,8 +208,8 @@ def apply_chat_label_policy(
                 mode == "learning" and state_override == "Making something"
             ):
                 return ("", f"Working in {label}", state_override)
-            if mode == "chatting" and not state_override:
-                return ("", details_override, f"In {label}")
+            if mode == "chatting":
+                return ("", f"Chatting in {label}", state_override)
             if mode == "done":
                 return ("", f"Finished in {label}", state_override)
         return (task, details_override, state_override)
@@ -203,8 +229,8 @@ def apply_chat_label_policy(
         mode == "learning" and state_override == "Making something"
     ):
         return ("", f"Working {prep} {label}", state_override)
-    if mode == "chatting" and not state_override:
-        return ("", details_override, f"In {label}")
+    if mode == "chatting":
+        return ("", f"Chatting in {label}", state_override)
     if mode == "done":
         done_prefix = "Finished:" if prep == "on" else "Finished in"
         return ("", f"{done_prefix} {label}", state_override)
@@ -424,7 +450,8 @@ def read_status(
     now_ts = now if now is not None else time.time()
     cfg = config or {}
     chat_label_mode = resolve_chat_label_mode(cfg)
-    include_ui = chat_label_mode != "off"
+    show_step = resolve_show_bot_step(cfg, chat_label_mode)
+    include_ui = (chat_label_mode != "off") or show_step
 
     status_data: Optional[Dict[str, Any]] = None
     if STATUS_FILE.is_file():
@@ -478,6 +505,15 @@ def read_status(
         details_o = "" if is_remote else str(snap.get("details", "") or "")
         state_o = "" if is_remote else str(snap.get("state", "") or "")
         if not is_remote:
+            has_explicit_activity = bool(live_activity(now_ts).get("state"))
+            bot_step = str(snap.get("bot_step") or "").strip()
+            if (
+                show_step
+                and bot_step
+                and not has_explicit_activity
+                and mode in ("working", "waiting", "learning", "chatting")
+            ):
+                state_o = bot_step
             task, details_o, state_o = apply_chat_label_policy(
                 mode,
                 task,
@@ -522,8 +558,8 @@ def build_presence(
             cfg["state"] = "Sleeping..."
             cfg["large_text"] = "Muse - Sleeping"
         elif auto_idle == "idle":
-            cfg["state"] = "Idle"
-            cfg["large_text"] = "Muse - Idle"
+            cfg["state"] = "Idling..."
+            cfg["large_text"] = "Muse - Idling"
         else:
             cfg["state"] = "Ready"
             cfg["large_text"] = "Muse - Ready"
@@ -532,6 +568,8 @@ def build_presence(
         details = details_override
     elif task and mode in ("working", "waiting", "approval"):
         details = f"Working on {task}"
+    elif task and mode == "chatting":
+        details = f"Chatting in {task}"
     elif task and mode == "learning" and state_override == "Making something":
         details = f"Working on {task}"
     elif task and mode == "learning":
@@ -544,8 +582,6 @@ def build_presence(
         details = cfg["details"].replace("Muse AI", bot_name)
 
     state = state_override or cfg["state"]
-    if mode == "chatting" and task and not state_override:
-        state = f"In {task}"
     if task and mode == "working" and not state_override:
         state = "Working"
 
@@ -568,6 +604,27 @@ def format_display_state(
             return f"{state_override} - since {since_hm} {tz_label}"[:128]
         return f"Since {since_hm} {tz_label}"[:128]
     return f"{state} - since {since_hm} {tz_label}"[:128]
+
+
+def should_reset_timer(
+    prev_phase: Optional[str],
+    prev_label: str,
+    prev_idle_tier: Optional[str],
+    new_phase: str,
+    new_label: str,
+    new_idle_tier: Optional[str],
+) -> bool:
+    """Keep elapsed start_time steady across busy sub-states on the same task/chat."""
+    if prev_phase is None or new_phase != prev_phase:
+        return True
+    if new_phase == "idle":
+        return new_idle_tier != prev_idle_tier
+    if new_phase == "busy":
+        # Switching from one named task/chat to a different named task/chat resets timer;
+        # discovering the chat name mid-run ("" -> "Google Vids") preserves start_time.
+        if prev_label and new_label and prev_label != new_label:
+            return True
+    return False
 
 
 def connect_rpc(Presence: Any, client_id: str) -> Any:
@@ -604,14 +661,19 @@ def run_once_diagnostics() -> int:
         modes, tracker=tracker, now=now, config=config
     )
     assert snap is not None
-    if chat_label_mode == "private" and snap.get("chat_title"):
-        snap = dict(snap, chat_title="<redacted:private>")
+    if chat_label_mode == "private":
+        snap = dict(snap)
+        if snap.get("chat_title"):
+            snap["chat_title"] = "<redacted:private>"
+        if not resolve_show_bot_step(config, chat_label_mode) and snap.get("bot_step"):
+            snap["bot_step"] = "<redacted:private>"
     idle_s = snap.get("idle_seconds")
+    idle_after_s, sleep_after_s = resolve_afk_thresholds(config)
     auto_idle = None
     if mode == "idle" and idle_s is not None:
-        if idle_s >= SLEEP_AFTER_SECONDS:
+        if idle_s >= sleep_after_s:
             auto_idle = "sleeping"
-        elif idle_s >= IDLE_AFTER_SECONDS:
+        elif idle_s >= idle_after_s:
             auto_idle = "idle"
     details, state, image, large_text, small_img = build_presence(
         mode, task, details_o, state_o, modes, small_image, bot_name, auto_idle=auto_idle
@@ -719,7 +781,9 @@ def main() -> None:
     cleared = False
     warned_ax = False
     start_time: Optional[int] = None
-    last_timer_key: Optional[Tuple[str, str, Optional[str]]] = None
+    last_timer_phase: Optional[str] = None
+    last_timer_label = ""
+    last_timer_idle: Optional[str] = None
     last_payload_key: Optional[Tuple[str, str, Optional[int], str, str, str]] = None
     last_update_at = 0.0
     bot_name_cached = fetch_bot_name(client_id, config)
@@ -785,11 +849,12 @@ def main() -> None:
                 warned_ax = True
 
             idle_s = get_idle_seconds()
+            idle_after_s, sleep_after_s = resolve_afk_thresholds(config)
             auto_idle: Optional[str] = None
             if mode == "idle" and idle_s is not None:
-                if idle_s >= SLEEP_AFTER_SECONDS:
+                if idle_s >= sleep_after_s:
                     auto_idle = "sleeping"
-                elif idle_s >= IDLE_AFTER_SECONDS:
+                elif idle_s >= idle_after_s:
                     auto_idle = "idle"
 
             if clear_when_idle and mode == "idle":
@@ -801,14 +866,31 @@ def main() -> None:
                         log(f"Clear failed: {exc}")
                         connected = False
                     last_payload_key = None
-                    last_timer_key = None
+                    last_timer_phase = None
+                    last_timer_label = ""
+                    last_timer_idle = None
                     start_time = None
             else:
-                timer_label = details_o if (not task and chat_label_mode == "private") else task
-                timer_key = (mode, timer_label, auto_idle if mode == "idle" else None)
-                if timer_key != last_timer_key or start_time is None:
+                timer_phase = "idle" if mode == "idle" else ("done" if mode == "done" else "busy")
+                timer_label = (
+                    str((snap or {}).get("chat_kind") or "")
+                    if (not task and chat_label_mode == "private")
+                    else task
+                )
+                idle_tier = auto_idle if mode == "idle" else None
+                if start_time is None or should_reset_timer(
+                    last_timer_phase,
+                    last_timer_label,
+                    last_timer_idle,
+                    timer_phase,
+                    timer_label,
+                    idle_tier,
+                ):
                     start_time = int(now)
-                    last_timer_key = timer_key
+                last_timer_phase = timer_phase
+                if timer_label or timer_phase != "busy":
+                    last_timer_label = timer_label
+                last_timer_idle = idle_tier
 
                 details, state, image, large_text, small_img = build_presence(
                     mode,
@@ -849,18 +931,32 @@ def main() -> None:
                         except Exception:
                             pass
 
+        if not running:
+            tracker.reset()
         if not running and (connected or not cleared):
             try:
-                if not connected:
+                if not connected or rpc is None:
                     rpc = connect_rpc(Presence, client_id)
-                rpc.clear()
+                try:
+                    rpc.clear()
+                except Exception:
+                    # Stale IPC socket: reconnect once so Discord definitely clears the card
+                    try:
+                        rpc.close()
+                    except Exception:
+                        pass
+                    rpc = connect_rpc(Presence, client_id)
+                    rpc.clear()
                 rpc.close()
                 log("Muse closed - presence cleared.")
             except Exception as exc:
                 log(f"Clear failed: {exc}")
+            rpc = None
             connected = False
             start_time = None
-            last_timer_key = None
+            last_timer_phase = None
+            last_timer_label = ""
+            last_timer_idle = None
             last_payload_key = None
             cleared = True
         elif running:
